@@ -381,7 +381,7 @@ PowerMonitor is a ~2 MB native Windows app for tracking current power draw, toda
 - [ ] 版本号 `Cargo.toml` 与 tag 一致（当前 `3.3.0`）
 - [ ] 重新运行 `cargo test`
 - [ ] 重新运行 `cargo build --release` 并确认图标正常
-- [ ] 上传 `PowerMonitor-v3.3.0.exe`
+- [ ] 上传 `PowerMonitor-v3.3.0.exe`（已发布时在 Releases 中确认附件可下载）
 - [ ] 重新计算 SHA-256 并写入 Release Notes
 - [ ] Release 正文包含升级说明、限制和截图
 
