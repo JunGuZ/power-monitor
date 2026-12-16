@@ -1,0 +1,21 @@
+# Cargo outputs
+/target/
+
+# Local executables and local state
+*.exe
+*.pdb
+power_state.txt
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Local preview images (documentation assets live in docs/assets/)
+/PowerMonitor-*.png
+/功率监控-*.png
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+.env

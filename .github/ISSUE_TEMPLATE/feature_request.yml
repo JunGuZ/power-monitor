@@ -1,0 +1,39 @@
+name: Feature request / 功能建议
+description: 提出新功能、硬件适配或体验改进建议
+title: "[Feature] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出建议。请尽量描述使用场景和期望行为；较大的改动建议先讨论范围，再提交 PR。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题？
+      description: 当前遇到的痛点或使用场景
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议的方案或交互
+      description: 你希望它如何工作？是否有参考产品？
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 考虑过的替代方案
+    validations:
+      required: false
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: 约束确认
+      options:
+        - label: 这个建议可以保持本地优先（不强制联网、账号或遥测）
+          required: false
+        - label: 我理解涉及硬件读数的新功能需要目标硬件/驱动实际支持，无法凭空获取
+          required: false
