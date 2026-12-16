@@ -3,6 +3,7 @@
   <h1>PowerMonitor</h1>
   <p><strong>原生、轻量、本地优先的 Windows 功率监控与用电历史工具</strong></p>
   <p>
+    <a href="https://github.com/JunGuZ/power-monitor/actions/workflows/ci.yml"><img src="https://github.com/JunGuZ/power-monitor/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2B67DB?logo=windows&logoColor=white" alt="Windows 10 / 11" />
     <img src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" alt="Rust 2021" />
     <img src="https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white" alt="SQLite" />
