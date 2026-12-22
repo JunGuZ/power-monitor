@@ -1,10 +1,13 @@
 #![windows_subsystem = "windows"]
 
 mod autostart;
+mod mini_bar;
 mod sensors;
 mod storage;
+mod ui_theme;
 
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
+use mini_bar::{MiniState, WM_MINI_CLOSE, WM_MINI_OPEN};
 use sensors::{ModelOverrides, PowerModelInputs, SensorHub, SensorSnapshot};
 use std::{
     collections::BTreeMap,
@@ -12,7 +15,8 @@ use std::{
     ptr::{null, null_mut},
     time::Instant,
 };
-use storage::{Day, EnergyState, Settings, DETAIL_STEP};
+use storage::{Day, DetailPoint, EnergyState, Lang, Settings, ThemeMode, DETAIL_STEP};
+use ui_theme::{create_numeric_tray_icon, format_bytes, rgb, tr, Palette};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT,
     WPARAM,
@@ -73,11 +77,26 @@ const FORM_LAPTOP: usize = 117;
 const FORM_DESKTOP: usize = 118;
 const MODEL_SAVE: usize = 119;
 const MODEL_RESET: usize = 120;
-const BUTTON_COUNT: usize = 21;
-const PRICE_EDIT: usize = 121;
-const BASE_EDIT: usize = 122;
-const CPU_EDIT: usize = 123;
-const GPU_EDIT: usize = 124;
+const SET_TAB_GENERAL: usize = 121;
+const SET_TAB_MODEL: usize = 122;
+const TRAY_NUMERIC: usize = 123;
+const MINI_BAR_BTN: usize = 124;
+const THEME_SYS: usize = 125;
+const THEME_LIGHT: usize = 126;
+const THEME_DARK: usize = 127;
+const LANG_ZH: usize = 128;
+const LANG_EN: usize = 129;
+const RETENTION_CYCLE: usize = 130;
+const PRUNE_NOW: usize = 131;
+const EXPORT_CSV: usize = 132;
+const EXPORT_JSON: usize = 133;
+const TOGGLE_CPU: usize = 134;
+const TOGGLE_TEMP: usize = 135;
+const BUTTON_COUNT: usize = 36;
+const PRICE_EDIT: usize = 150;
+const BASE_EDIT: usize = 151;
+const CPU_EDIT: usize = 152;
+const GPU_EDIT: usize = 153;
 const EDIT_COUNT: usize = 4;
 const EM_SETCUEBANNER: u32 = 0x1501;
 const MIN_ZOOM_MINUTES: usize = 10;
@@ -85,21 +104,35 @@ const DETAIL_MINUTE_LIMIT: usize = 120;
 const SHOW: usize = 201;
 const EXIT: usize = 202;
 const OPEN_SETTINGS: usize = 203;
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
+const OPEN_LIVE: usize = 204;
+const OPEN_HISTORY: usize = 205;
+const TOGGLE_PAUSE: usize = 206;
+const TRAY_MINI_TOGGLE: usize = 207;
+const TRAY_NUMERIC_TOGGLE: usize = 208;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+
+unsafe fn apply_window_dark_frame(hwnd: HWND, dark: bool) {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    type SetAttr = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
+    let dll = LoadLibraryExW(wide("dwmapi.dll").as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if dll == 0 {
+        return;
+    }
+    if let Some(proc_addr) = GetProcAddress(dll, b"DwmSetWindowAttribute\0".as_ptr()) {
+        let func: SetAttr = std::mem::transmute(proc_addr);
+        let val: i32 = if dark { 1 } else { 0 };
+        let _ = func(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&val as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+    FreeLibrary(dll);
 }
-const BACK: COLORREF = rgb(241, 247, 255);
-const WHITE: COLORREF = rgb(255, 255, 255);
-const BORDER: COLORREF = rgb(214, 226, 242);
-const BLUE: COLORREF = rgb(29, 86, 190);
-const BLUE_SOFT: COLORREF = rgb(235, 243, 255);
-const TINT: COLORREF = rgb(229, 239, 255);
-const INK: COLORREF = rgb(20, 40, 72);
-const MUTED: COLORREF = rgb(78, 99, 130);
-const TEAL: COLORREF = rgb(12, 118, 111);
-const WARN: COLORREF = rgb(157, 73, 22);
-const DANGER: COLORREF = rgb(185, 48, 48);
-const OK_GREEN: COLORREF = rgb(22, 130, 86);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -109,13 +142,19 @@ fn fmt_metric(value: Option<f64>, unit: &str) -> String {
 }
 
 type Trend = Vec<(i64, Option<f64>, Option<f64>)>;
-type DetailSeries = Vec<(u32, Option<f64>, Option<f64>)>;
+type DetailSeries = Vec<DetailPoint>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Live,
     History,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    ModelData,
 }
 
 fn rgb_alpha(color: COLORREF, alpha: u8) -> u32 {
@@ -260,7 +299,7 @@ unsafe fn plot_xy_series(
         height_px + pad * 2.0,
         CombineModeReplace,
     );
-    for (j, color) in [rgb(39, 105, 225), TEAL].into_iter().enumerate() {
+    for (j, color) in [s.pal.blue_line, s.pal.teal].into_iter().enumerate() {
         let mut segment = Vec::new();
         for &(xx, total, gpu) in values {
             if let Some(value) = if j == 0 { total } else { gpu } {
@@ -272,6 +311,70 @@ unsafe fn plot_xy_series(
             }
         }
         smooth_series(graphics, s, &segment, chart.1, baseline, color, mark_latest);
+    }
+    GdipResetClip(graphics);
+    GdipDeleteGraphics(graphics);
+}
+
+unsafe fn plot_overlay_line(
+    s: &Surface,
+    chart: (i32, i32, i32, i32),
+    values: &[(f32, Option<f64>)],
+    max_val: f64,
+    color: COLORREF,
+    dashed: bool,
+) {
+    let baseline = chart.1 + chart.3;
+    let base_px = s.px(baseline) as f32;
+    let top_px = s.px(chart.1) as f32;
+    let height_px = base_px - top_px;
+    GdiFlush();
+    let mut graphics = null_mut();
+    if GdipCreateFromHDC(s.dc, &mut graphics) != 0 {
+        return;
+    }
+    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
+    let pad = s.px(2) as f32;
+    GdipSetClipRect(
+        graphics,
+        s.px(chart.0) as f32 - pad,
+        top_px - pad,
+        (s.px(chart.0 + chart.2) - s.px(chart.0)) as f32 + pad * 2.0,
+        height_px + pad * 2.0,
+        CombineModeReplace,
+    );
+    let mut pen: *mut GpPen = null_mut();
+    if GdipCreatePen1(
+        rgb_alpha(color, 215),
+        s.px(1).max(1) as f32 * 1.6,
+        UnitPixel,
+        &mut pen,
+    ) == 0
+    {
+        if dashed {
+            GdipSetPenDashStyle(pen, DashStyleDash);
+        }
+        let mut segment: Vec<(f32, f32)> = Vec::new();
+        let draw_seg = |seg: &[(f32, f32)]| {
+            if seg.len() < 2 {
+                return;
+            }
+            for pair in seg.windows(2) {
+                GdipDrawLine(graphics, pen, pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+            }
+        };
+        for &(xx, val) in values {
+            if let Some(v) = val {
+                let yy = (base_px - height_px * (v / max_val).clamp(0.0, 1.0) as f32)
+                    .clamp(top_px, base_px);
+                segment.push((xx, yy));
+            } else {
+                draw_seg(&segment);
+                segment.clear();
+            }
+        }
+        draw_seg(&segment);
+        GdipDeletePen(pen);
     }
     GdipResetClip(graphics);
     GdipDeleteGraphics(graphics);
@@ -295,7 +398,7 @@ unsafe fn draw_dashed_hline(s: &Surface, x1: i32, x2: i32, y: i32, color: COLORR
 
 unsafe fn draw_hover_marker(s: &Surface, x: i32, y: i32, color: COLORREF) {
     let radius = s.px(4).max(3);
-    let brush = CreateSolidBrush(WHITE);
+    let brush = CreateSolidBrush(s.pal.card);
     let pen = CreatePen(PS_SOLID as i32, s.px(2).max(2), color);
     let old_b = SelectObject(s.dc, brush);
     let old_p = SelectObject(s.dc, pen);
@@ -323,7 +426,7 @@ unsafe fn draw_tooltip(
     let tip_w = rows
         .iter()
         .map(|(_, text)| 28 + text.chars().count() as i32 * 8)
-        .fold(148, i32::max)
+        .fold(152, i32::max)
         .min((chart.2 - 12).max(120));
     let tip_h = 34 + (rows.len().max(1) as i32) * 20;
     let tx = if anchor_x + 14 + tip_w <= chart.0 + chart.2 {
@@ -341,17 +444,9 @@ unsafe fn draw_tooltip(
     } else {
         chart.1 + 8
     };
-    s.panel(
-        tx + 2,
-        ty + 3,
-        tip_w,
-        tip_h,
-        rgb(224, 233, 247),
-        rgb(224, 233, 247),
-        10,
-    );
-    s.panel(tx, ty, tip_w, tip_h, WHITE, rgb(166, 190, 228), 10);
-    s.text((tx + 11, ty + 6, tip_w - 22, 18), header, s.sm, MUTED, DT_LEFT);
+    s.panel(tx + 2, ty + 3, tip_w, tip_h, s.pal.shadow, s.pal.shadow, 10);
+    s.panel(tx, ty, tip_w, tip_h, s.pal.card, s.pal.tip_border, 10);
+    s.text((tx + 11, ty + 6, tip_w - 22, 18), header, s.sm, s.pal.muted, DT_LEFT);
     for (i, (color, text)) in rows.iter().enumerate() {
         s.text(
             (tx + 11, ty + 26 + i as i32 * 20, tip_w - 22, 18),
@@ -422,11 +517,18 @@ unsafe fn stroke_rounded(
     GdipDeletePath(path);
 }
 
-unsafe fn draw_switch(d: &DRAWITEMSTRUCT, on: bool, pressed: bool, dpi: i32, font: isize) {
+unsafe fn draw_switch(
+    d: &DRAWITEMSTRUCT,
+    on: bool,
+    pressed: bool,
+    dpi: i32,
+    font: isize,
+    pal: Palette,
+) {
     let r = d.rcItem;
-    let white = CreateSolidBrush(WHITE);
-    FillRect(d.hDC, &r, white);
-    DeleteObject(white);
+    let card_bg = CreateSolidBrush(pal.card);
+    FillRect(d.hDC, &r, card_bg);
+    DeleteObject(card_bg);
     let mut text = [0u16; 32];
     GetWindowTextW(d.hwndItem, text.as_mut_ptr(), text.len() as i32);
     let px = |value: i32| scale(value, dpi) as f32;
@@ -436,7 +538,7 @@ unsafe fn draw_switch(d: &DRAWITEMSTRUCT, on: bool, pressed: bool, dpi: i32, fon
     let track_y = (r.top + r.bottom) as f32 / 2.0 - track_h / 2.0;
     let old_font = SelectObject(d.hDC, font);
     SetBkMode(d.hDC, TRANSPARENT as i32);
-    SetTextColor(d.hDC, if on { BLUE } else { MUTED });
+    SetTextColor(d.hDC, if on { pal.blue } else { pal.muted });
     let mut label_rect = RECT {
         left: r.left + px(2) as i32,
         top: r.top,
@@ -458,14 +560,14 @@ unsafe fn draw_switch(d: &DRAWITEMSTRUCT, on: bool, pressed: bool, dpi: i32, fon
         GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
         let track_color = if on {
             if pressed {
-                rgb(25, 77, 174)
+                pal.blue
             } else {
-                rgb(39, 100, 216)
+                pal.blue_line
             }
         } else if pressed {
-            rgb(184, 199, 218)
+            pal.switch_border
         } else {
-            rgb(204, 217, 233)
+            pal.switch_off
         };
         fill_rounded(
             graphics,
@@ -484,7 +586,7 @@ unsafe fn draw_switch(d: &DRAWITEMSTRUCT, on: bool, pressed: bool, dpi: i32, fon
                 track_w,
                 track_h,
                 track_h / 2.0,
-                rgb_alpha(rgb(177, 193, 214), 190),
+                rgb_alpha(pal.switch_border, 190),
                 (dpi as f32 / 96.0).max(1.0),
             );
         }
@@ -497,7 +599,7 @@ unsafe fn draw_switch(d: &DRAWITEMSTRUCT, on: bool, pressed: bool, dpi: i32, fon
         };
         let knob_y = track_y + (track_h - knob) / 2.0;
         let mut shadow: *mut GpSolidFill = null_mut();
-        if GdipCreateSolidFill(rgb_alpha(rgb(18, 41, 82), 42), &mut shadow) == 0 {
+        if GdipCreateSolidFill(rgb_alpha(rgb(10, 20, 40), 50), &mut shadow) == 0 {
             GdipFillEllipse(graphics, shadow.cast(), knob_x, knob_y + px(1), knob, knob);
             GdipDeleteBrush(shadow.cast());
         }
@@ -514,7 +616,7 @@ unsafe fn draw_switch(d: &DRAWITEMSTRUCT, on: bool, pressed: bool, dpi: i32, fon
                 (r.right - r.left) as f32 - px(4),
                 (r.bottom - r.top) as f32 - px(4),
                 px(10),
-                rgb_alpha(rgb(67, 126, 232), 165),
+                rgb_alpha(pal.blue_line, 165),
                 (dpi as f32 / 72.0).max(1.0),
             );
         }
@@ -522,11 +624,11 @@ unsafe fn draw_switch(d: &DRAWITEMSTRUCT, on: bool, pressed: bool, dpi: i32, fon
     }
 }
 
-unsafe fn draw_zoom_button(d: &DRAWITEMSTRUCT, dpi: i32, font: isize) {
+unsafe fn draw_zoom_button(d: &DRAWITEMSTRUCT, dpi: i32, font: isize, pal: Palette) {
     let r = d.rcItem;
     let pressed = d.itemState & ODS_SELECTED != 0;
-    let brush = CreateSolidBrush(if pressed { rgb(220, 234, 255) } else { WHITE });
-    let pen = CreatePen(PS_SOLID as i32, 1, rgb(102, 153, 235));
+    let brush = CreateSolidBrush(if pressed { pal.tint } else { pal.card });
+    let pen = CreatePen(PS_SOLID as i32, 1, pal.blue_line);
     let old_brush = SelectObject(d.hDC, brush);
     let old_pen = SelectObject(d.hDC, pen);
     RoundRect(
@@ -546,7 +648,7 @@ unsafe fn draw_zoom_button(d: &DRAWITEMSTRUCT, dpi: i32, font: isize) {
     GetWindowTextW(d.hwndItem, text.as_mut_ptr(), text.len() as i32);
     let old_font = SelectObject(d.hDC, font);
     SetBkMode(d.hDC, TRANSPARENT as i32);
-    SetTextColor(d.hDC, BLUE);
+    SetTextColor(d.hDC, pal.blue);
     let mut text_rect = RECT {
         left: r.left + scale(29, dpi),
         top: r.top,
@@ -563,7 +665,7 @@ unsafe fn draw_zoom_button(d: &DRAWITEMSTRUCT, dpi: i32, font: isize) {
     let radius = scale(4, dpi).max(3);
     let cx = r.left + scale(17, dpi);
     let cy = (r.top + r.bottom) / 2 - scale(1, dpi);
-    let icon_pen = CreatePen(PS_SOLID as i32, scale(2, dpi).max(1), BLUE);
+    let icon_pen = CreatePen(PS_SOLID as i32, scale(2, dpi).max(1), pal.blue);
     let old_icon_pen = SelectObject(d.hDC, icon_pen);
     let old_icon_brush = SelectObject(d.hDC, GetStockObject(NULL_BRUSH as i32));
     Ellipse(
@@ -686,17 +788,17 @@ fn compute_series_stats(
     let mut max_w = f64::NEG_INFINITY;
     let mut gpu_count = 0usize;
     let mut gpu_sum = 0.0;
-    for &(offset, total, gpu) in series {
-        if offset < start_sec || offset >= end_sec {
+    for p in series {
+        if p.offset < start_sec || p.offset >= end_sec {
             continue;
         }
-        if let Some(w) = total {
+        if let Some(w) = p.total_w {
             count += 1;
             sum_w += w;
             min_w = min_w.min(w);
             max_w = max_w.max(w);
         }
-        if let Some(g) = gpu {
+        if let Some(g) = p.gpu_w {
             gpu_count += 1;
             gpu_sum += g;
         }
@@ -807,7 +909,7 @@ fn hovered_series_index(a: &App, mx: i32, chart: (i32, i32, i32, i32)) -> Option
     let span_sec = view.1.saturating_sub(view.0).max(1) as f64 * 60.0;
     let fraction = ((mx - chart.0) as f64 / chart.2 as f64).clamp(0.0, 1.0);
     let target = start_sec + fraction * span_sec;
-    let first = a.detail_data[0].0 as f64;
+    let first = a.detail_data[0].offset as f64;
     let index = ((target - first) / a.detail_step as f64).round() as isize;
     Some(index.clamp(0, a.detail_data.len() as isize - 1) as usize)
 }
@@ -874,6 +976,8 @@ struct App {
     detail_drag_origin_x: i32,
     detail_dragging: bool,
     detail_hover: Option<usize>,
+    detail_show_cpu: bool,
+    detail_show_temp: bool,
     live_hover: Option<usize>,
     history_bar_hover: Option<usize>,
     history_row_hover: Option<usize>,
@@ -882,26 +986,32 @@ struct App {
     end: NaiveDate,
     range: i64,
     view: View,
+    settings_tab: SettingsTab,
     page: usize,
     ticks: u64,
     last: (Instant, DateTime<Utc>),
     tray: bool,
+    tray_icon: HICON,
+    mini_hwnd: HWND,
+    paused: bool,
     controls: [HWND; BUTTON_COUNT],
     edits: [HWND; EDIT_COUNT],
     fonts: FontCache,
+    pal: Palette,
     edit_bg: isize,
     query_error: Option<String>,
     settings: Settings,
     auto_start: bool,
     settings_notice: Option<String>,
     settings_notice_ok: bool,
+    db_size_bytes: Option<u64>,
 }
 
 impl App {
     fn new() -> Self {
         let mut sensor = SensorHub::new();
         let today = Local::now().date_naive();
-        let energy = EnergyState::load();
+        let mut energy = EnergyState::load();
         let mut settings_notice = None;
         let settings = match energy.load_settings() {
             Ok(settings) => settings,
@@ -910,6 +1020,9 @@ impl App {
                 Settings::default()
             }
         };
+        if settings.retention_days > 0 {
+            let _ = energy.prune_detail_older_than(settings.retention_days, today);
+        }
         sensor.set_overrides(ModelOverrides {
             laptop: settings.model_laptop,
             base_w: settings.model_base_w,
@@ -927,6 +1040,7 @@ impl App {
                 false
             }
         };
+        let pal = Palette::resolve(settings.theme);
         let mut app = Self {
             sensor,
             snap,
@@ -942,6 +1056,8 @@ impl App {
             detail_drag_origin_x: 0,
             detail_dragging: false,
             detail_hover: None,
+            detail_show_cpu: false,
+            detail_show_temp: false,
             live_hover: None,
             history_bar_hover: None,
             history_row_hover: None,
@@ -950,22 +1066,190 @@ impl App {
             end: today,
             range: 7,
             view: View::Live,
+            settings_tab: SettingsTab::General,
             page: 0,
             ticks: 0,
             last: (Instant::now(), Utc::now()),
             tray: false,
+            tray_icon: 0,
+            mini_hwnd: 0,
+            paused: false,
             controls: [0; BUTTON_COUNT],
             edits: [0; EDIT_COUNT],
             fonts: FontCache::empty(),
+            pal,
             edit_bg: 0,
             query_error: None,
             settings,
             auto_start,
             settings_notice,
             settings_notice_ok: false,
+            db_size_bytes: EnergyState::db_file_size(),
         };
         app.refresh();
         app
+    }
+
+    fn lang(&self) -> Lang {
+        self.settings.lang
+    }
+
+    unsafe fn refresh_palette(&mut self, hwnd: HWND) {
+        self.pal = Palette::resolve(self.settings.theme);
+        if self.edit_bg != 0 {
+            DeleteObject(self.edit_bg);
+        }
+        self.edit_bg = CreateSolidBrush(self.pal.edit_bg);
+        apply_window_dark_frame(hwnd, self.pal.dark);
+        self.sync_mini_bar(hwnd);
+    }
+
+    fn mini_state(&self, parent: HWND) -> MiniState {
+        let gpu_temp_c = self.snap.gpus.iter().filter_map(|g| g.temp_c).reduce(f64::max);
+        MiniState {
+            parent,
+            palette: self.pal,
+            total_w: self.snap.total_w,
+            cpu_pct: self.snap.cpu_pct,
+            gpu_temp_c,
+            battery_power: self.snap.battery_power,
+            paused: self.paused,
+        }
+    }
+
+    unsafe fn sync_mini_bar(&mut self, hwnd: HWND) {
+        if self.settings.mini_bar {
+            if self.mini_hwnd == 0 {
+                let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
+                self.mini_hwnd = mini_bar::create(hwnd, self.mini_state(hwnd), dpi);
+            } else {
+                mini_bar::update(self.mini_hwnd, self.mini_state(hwnd));
+            }
+        } else if self.mini_hwnd != 0 {
+            mini_bar::destroy(self.mini_hwnd);
+            self.mini_hwnd = 0;
+        }
+    }
+
+    fn toggle_tray_numeric(&mut self) {
+        let mut next = self.settings;
+        next.tray_numeric_icon = !next.tray_numeric_icon;
+        self.update_settings(next, None);
+    }
+
+    unsafe fn toggle_mini_bar(&mut self, hwnd: HWND) {
+        let mut next = self.settings;
+        next.mini_bar = !next.mini_bar;
+        self.update_settings(next, None);
+        self.sync_mini_bar(hwnd);
+    }
+
+    unsafe fn set_theme(&mut self, hwnd: HWND, theme: ThemeMode) {
+        let mut next = self.settings;
+        next.theme = theme;
+        self.update_settings(next, None);
+        self.refresh_palette(hwnd);
+    }
+
+    unsafe fn set_lang(&mut self, hwnd: HWND, lang: Lang) {
+        let mut next = self.settings;
+        next.lang = lang;
+        self.update_settings(next, None);
+        SetWindowTextW(
+            hwnd,
+            wide(tr(lang, "功率监控", "PowerMonitor")).as_ptr(),
+        );
+    }
+
+    fn cycle_retention(&mut self) {
+        let next_days = match self.settings.retention_days {
+            0 => 30,
+            30 => 90,
+            90 => 180,
+            180 => 365,
+            _ => 0,
+        };
+        let mut next = self.settings;
+        next.retention_days = next_days;
+        let msg = if next_days == 0 {
+            tr(self.lang(), "已设为永久保留历史明细。", "Detail retention set to forever.")
+        } else {
+            tr(self.lang(), "已更新历史明细保留周期，启动时自动清理。", "Detail retention updated; pruned on startup.")
+        };
+        self.update_settings(next, Some(msg));
+    }
+
+    fn prune_now(&mut self) {
+        if self.settings.retention_days == 0 {
+            self.settings_notice = Some(
+                tr(
+                    self.lang(),
+                    "当前为永久保留；请先选择 30/90/180/365 天保留周期。",
+                    "Retention is set to forever; pick 30/90/180/365 days first.",
+                )
+                .to_string(),
+            );
+            self.settings_notice_ok = false;
+            return;
+        }
+        match self
+            .energy
+            .prune_detail_older_than(self.settings.retention_days, self.today)
+        {
+            Ok(removed) => {
+                self.db_size_bytes = EnergyState::db_file_size();
+                let msg = match self.lang() {
+                    Lang::Zh => format!("已清理 {removed} 条过期 10 秒明细（日总量已保留）。"),
+                    Lang::En => format!("Pruned {removed} expired 10s detail rows (daily totals kept)."),
+                };
+                self.settings_notice = Some(msg);
+                self.settings_notice_ok = true;
+            }
+            Err(e) => {
+                self.settings_notice = Some(format!(
+                    "{}{e}",
+                    tr(self.lang(), "清理失败：", "Prune failed: ")
+                ));
+                self.settings_notice_ok = false;
+            }
+        }
+    }
+
+    fn export_data(&mut self, json: bool) {
+        let dir = match EnergyState::data_dir() {
+            Ok(d) => d.join("exports"),
+            Err(e) => {
+                self.settings_notice = Some(e.to_string());
+                self.settings_notice_ok = false;
+                return;
+            }
+        };
+        let stamp = Local::now().format("%Y%m%d-%H%M%S");
+        let ext = if json { "json" } else { "csv" };
+        let path = dir.join(format!("power-export-{stamp}.{ext}"));
+        let res = if json {
+            self.energy.export_daily_json(&path, self.settings.effective_price())
+        } else {
+            self.energy.export_daily_csv(&path, self.settings.effective_price())
+        };
+        match res {
+            Ok(days) => {
+                let name = path.file_name().unwrap().to_string_lossy();
+                let msg = match self.lang() {
+                    Lang::Zh => format!("已导出 {days} 天汇总 → exports\\{name}"),
+                    Lang::En => format!("Exported {days} days → exports\\{name}"),
+                };
+                self.settings_notice = Some(msg);
+                self.settings_notice_ok = true;
+            }
+            Err(e) => {
+                self.settings_notice = Some(format!(
+                    "{}{e}",
+                    tr(self.lang(), "导出失败：", "Export failed: ")
+                ));
+                self.settings_notice_ok = false;
+            }
+        }
     }
 
     fn history(&self) -> bool {
@@ -1157,7 +1441,7 @@ impl App {
         let detailed = span <= DETAIL_MINUTE_LIMIT;
         let detail = self.history_day.map_or(Ok(Vec::new()), |day| {
             self.energy
-                .day_series(day, self.detail_view.0, self.detail_view.1, detailed)
+                .day_detail_series(day, self.detail_view.0, self.detail_view.1, detailed)
         });
         self.detail_step = if detailed { DETAIL_STEP } else { 60 };
         self.query_error = match (recent, days, today, detail) {
@@ -1276,20 +1560,26 @@ impl App {
             self.end = local;
         }
         self.today = local;
-        self.energy.record(
-            self.last.1,
-            current.1,
-            (current.0 - self.last.0).as_secs_f64(),
-            self.snap.total_w,
-            self.snap.gpu_w,
-            self.snap.battery_power,
-        );
-        self.last = current;
-        self.snap = self.sensor.sample();
-        self.ticks += 1;
-        if self.ticks % 10 == 0 {
-            self.energy.save();
+        if !self.paused {
+            let max_gpu_temp = self.snap.gpus.iter().filter_map(|g| g.temp_c).reduce(f64::max);
+            self.energy.record_full(
+                self.last.1,
+                current.1,
+                (current.0 - self.last.0).as_secs_f64(),
+                self.snap.total_w,
+                self.snap.gpu_w,
+                self.snap.battery_power,
+                self.snap.cpu_pct,
+                max_gpu_temp,
+            );
+            self.snap = self.sensor.sample();
+            self.ticks += 1;
+            if self.ticks % 10 == 0 {
+                self.energy.save();
+                self.db_size_bytes = EnergyState::db_file_size();
+            }
         }
+        self.last = current;
         if visible {
             self.refresh_on_tick();
         }
@@ -1304,6 +1594,7 @@ struct Surface {
     title: isize,
     value: isize,
     unit: isize,
+    pal: Palette,
 }
 
 impl Surface {
@@ -1354,7 +1645,7 @@ impl Surface {
         DeleteObject(pen);
     }
     unsafe fn card(&self, x: i32, y: i32, w: i32, h: i32, bg: COLORREF) {
-        self.panel(x, y, w, h, bg, BORDER, 16);
+        self.panel(x, y, w, h, bg, self.pal.border, 16);
     }
     unsafe fn text(
         &self,
@@ -1400,7 +1691,7 @@ impl Surface {
         DeleteObject(pen);
     }
     unsafe fn progress_bar(&self, x: i32, y: i32, w: i32, h: i32, frac: f64, color: COLORREF) {
-        self.panel(x, y, w, h, rgb(228, 236, 247), rgb(228, 236, 247), h);
+        self.panel(x, y, w, h, self.pal.bar_track, self.pal.bar_track, h);
         let fill_w = ((w as f64 * frac.clamp(0.0, 1.0)).round() as i32).max(0);
         if fill_w > 0 {
             self.panel(x, y, fill_w.max(h.min(w)), h, color, color, h);
@@ -1460,23 +1751,49 @@ unsafe fn paint(hwnd: HWND, app: &mut App) {
         title: app.fonts.title,
         value: app.fonts.value,
         unit: app.fonts.unit,
+        pal: app.pal,
     };
+    let p = s.pal;
+    let l = app.lang();
     let (w, h) = (width * 96 / dpi, height * 96 / dpi);
     SetBkMode(dc, TRANSPARENT as i32);
-    let bg = CreateSolidBrush(BACK);
+    let bg = CreateSolidBrush(p.back);
     FillRect(dc, &client, bg);
     DeleteObject(bg);
 
     // Compact unified top header bar
-    s.text((24, 14, 112, 34), "功率监控", s.title, INK, DT_LEFT);
-    let (status_text, status_color, status_bg) = if app.snap.battery_power {
-        ("● 电池实测", OK_GREEN, rgb(225, 245, 236))
+    let title_text = tr(l, "功率监控", "PowerMon");
+    let title_w = match l {
+        Lang::Zh => 118,
+        Lang::En => 136,
+    };
+    s.text((24, 14, title_w, 34), title_text, s.title, p.ink, DT_LEFT);
+    let (status_text, status_color, status_bg) = if app.paused {
+        (
+            tr(l, "⏸ 采集已暂停", "⏸ Paused"),
+            p.warn,
+            p.warn_bg,
+        )
+    } else if app.snap.battery_power {
+        (
+            tr(l, "● 电池实测", "● Battery"),
+            p.ok_green,
+            p.ok_bg,
+        )
     } else {
         match app.snap.on_battery {
-            Some(true) => ("● 电池估算", WARN, rgb(252, 238, 224)),
-            Some(false) if app.snap.model_inputs.laptop => ("● 交流估算 · 笔记本", BLUE, TINT),
-            Some(false) => ("● 交流估算 · 台式机", BLUE, TINT),
-            None => ("● 模型估算", BLUE, TINT),
+            Some(true) => (tr(l, "● 电池估算", "● Batt est."), p.warn, p.warn_bg),
+            Some(false) if app.snap.model_inputs.laptop => (
+                tr(l, "● 交流估算 · 笔记本", "● AC · Laptop est."),
+                p.blue,
+                p.tint,
+            ),
+            Some(false) => (
+                tr(l, "● 交流估算 · 台式机", "● AC · Desktop est."),
+                p.blue,
+                p.tint,
+            ),
+            None => (tr(l, "● 模型估算", "● Model est."), p.blue, p.tint),
         }
     };
     let badge_w = (s.measure_width(status_text, s.sm) + 20).clamp(96, 176);
@@ -1497,14 +1814,21 @@ unsafe fn paint(hwnd: HWND, app: &mut App) {
     }
     let error = app.energy.error.as_ref().or(app.query_error.as_ref());
     let footer = error.map_or_else(
-        || "本地 SQLite · 仅统计程序运行期间 · 非插座电量".to_string(),
-        |e| format!("SQLite 读写异常 · {e}"),
+        || {
+            tr(
+                l,
+                "本地 SQLite · 仅统计程序运行期间 · 非插座电量",
+                "Local SQLite · Running time only · Not wall-outlet metering",
+            )
+            .to_string()
+        },
+        |e| format!("{} {e}", tr(l, "SQLite 读写异常 ·", "SQLite error ·")),
     );
     s.text(
         (24, h - 28, w - 48, 18),
         &footer,
         s.sm,
-        if error.is_some() { WARN } else { MUTED },
+        if error.is_some() { p.warn } else { p.muted },
         DT_LEFT,
     );
     BitBlt(dest, 0, 0, width, height, dc, 0, 0, SRCCOPY);
@@ -1515,6 +1839,8 @@ unsafe fn paint(hwnd: HWND, app: &mut App) {
 }
 
 unsafe fn live(s: &Surface, a: &App, w: i32, h: i32) {
+    let p = s.pal;
+    let l = a.lang();
     let x = 24;
     let content = w - 48;
     let card = (content - 24) / 3;
@@ -1523,128 +1849,164 @@ unsafe fn live(s: &Surface, a: &App, w: i32, h: i32) {
     let total_kwh = day.kwh + day.legacy_kwh;
     let has_today = day.seconds > 0.0 || day.legacy_kwh > 0.0;
     let source = if a.snap.battery_power {
-        "电池放电实测"
+        tr(l, "电池放电实测", "Battery discharge rate")
     } else {
         match a.snap.on_battery {
-            Some(true) => "电池读数不可用 · 模型估算",
-            Some(false) if a.snap.model_inputs.laptop => "交流供电 · 笔记本估算",
-            Some(false) => "交流供电 · 台式机估算",
-            None => "模型估算 · 非墙插实测",
+            Some(true) => tr(l, "电池读数不可用 · 模型估算", "Battery N/A · estimated"),
+            Some(false) if a.snap.model_inputs.laptop => {
+                tr(l, "交流供电 · 笔记本估算", "AC power · laptop est.")
+            }
+            Some(false) => tr(l, "交流供电 · 台式机估算", "AC power · desktop est."),
+            None => tr(l, "模型估算 · 非墙插实测", "Estimated · not wall meter"),
         }
     };
     let energy_note = if let Some(cost) = has_today.then(|| fmt_cost(total_kwh, price)).flatten() {
-        format!("≈ {cost} · 含估算，详见历史")
+        match l {
+            Lang::Zh => format!("≈ {cost} · 含估算，详见历史"),
+            Lang::En => format!("≈ {cost} · incl. estimates"),
+        }
     } else {
-        "度 · 含估算，详见历史".to_string()
+        tr(l, "度 · 含估算，详见历史", "Incl. estimates · see history").to_string()
     };
 
     // Card 0: Power
-    s.card(x, 66, card, 104, TINT);
-    s.text((x + 14, 74, card - 28, 22), "当前整机功率", s.md, MUTED, DT_LEFT);
+    s.card(x, 66, card, 104, p.tint);
+    s.text(
+        (x + 14, 74, card - 28, 22),
+        tr(l, "当前整机功率", "System Power"),
+        s.md,
+        p.muted,
+        DT_LEFT,
+    );
     let pw = format!("{:.1}", a.snap.total_w);
     let pw_w = s.measure_width(&pw, s.value);
-    s.text((x + 14, 96, pw_w + 6, 40), &pw, s.value, BLUE, DT_LEFT);
-    s.text((x + 18 + pw_w, 108, 36, 24), "W", s.unit, BLUE, DT_LEFT);
-    s.text((x + 14, 140, card - 28, 20), source, s.sm, MUTED, DT_LEFT);
+    s.text((x + 14, 96, pw_w + 6, 40), &pw, s.value, p.blue, DT_LEFT);
+    s.text((x + 18 + pw_w, 108, 36, 24), "W", s.unit, p.blue, DT_LEFT);
+    s.text((x + 14, 140, card - 28, 20), source, s.sm, p.muted, DT_LEFT);
 
     // Card 1: Today energy (consistent inline kWh unit)
     let c1 = x + card + 12;
-    s.card(c1, 66, card, 104, WHITE);
-    s.text((c1 + 14, 74, card - 28, 22), "今日记录用电", s.md, MUTED, DT_LEFT);
+    s.card(c1, 66, card, 104, p.card);
+    s.text(
+        (c1 + 14, 74, card - 28, 22),
+        tr(l, "今日记录用电", "Today Energy"),
+        s.md,
+        p.muted,
+        DT_LEFT,
+    );
     if has_today {
         let ev = format!("{total_kwh:.4}");
         let ev_w = s.measure_width(&ev, s.value);
-        s.text((c1 + 14, 96, ev_w + 6, 40), &ev, s.value, INK, DT_LEFT);
-        s.text((c1 + 18 + ev_w, 108, 48, 24), "kWh", s.unit, MUTED, DT_LEFT);
+        s.text((c1 + 14, 96, ev_w + 6, 40), &ev, s.value, p.ink, DT_LEFT);
+        s.text((c1 + 18 + ev_w, 108, 48, 24), "kWh", s.unit, p.muted, DT_LEFT);
     } else {
-        s.text((c1 + 14, 96, card - 28, 40), "—", s.value, INK, DT_LEFT);
+        s.text((c1 + 14, 96, card - 28, 40), "—", s.value, p.ink, DT_LEFT);
     }
-    s.text((c1 + 14, 140, card - 28, 20), &energy_note, s.sm, MUTED, DT_LEFT);
+    s.text((c1 + 14, 140, card - 28, 20), &energy_note, s.sm, p.muted, DT_LEFT);
 
     // Card 2: CPU usage + subtle bar
     let c2 = x + 2 * (card + 12);
-    s.card(c2, 66, card, 104, WHITE);
-    s.text((c2 + 14, 74, card - 28, 22), "CPU 使用率", s.md, MUTED, DT_LEFT);
+    s.card(c2, 66, card, 104, p.card);
+    s.text(
+        (c2 + 14, 74, card - 28, 22),
+        tr(l, "CPU 使用率", "CPU Usage"),
+        s.md,
+        p.muted,
+        DT_LEFT,
+    );
     if let Some(cpu) = a.snap.cpu_pct {
         let cv = format!("{cpu:.1}");
         let cv_w = s.measure_width(&cv, s.value);
-        s.text((c2 + 14, 96, cv_w + 6, 40), &cv, s.value, INK, DT_LEFT);
-        s.text((c2 + 18 + cv_w, 108, 28, 24), "%", s.unit, MUTED, DT_LEFT);
+        s.text((c2 + 14, 96, cv_w + 6, 40), &cv, s.value, p.ink, DT_LEFT);
+        s.text((c2 + 18 + cv_w, 108, 28, 24), "%", s.unit, p.muted, DT_LEFT);
         let bar_color = if cpu >= 85.0 {
-            DANGER
+            p.danger
         } else if cpu >= 65.0 {
-            WARN
+            p.warn
         } else {
-            rgb(54, 118, 228)
+            p.blue_line
         };
         s.progress_bar(c2 + 14, 159, card - 28, 4, cpu / 100.0, bar_color);
     } else {
-        s.text((c2 + 14, 96, card - 28, 40), "—", s.value, INK, DT_LEFT);
+        s.text((c2 + 14, 96, card - 28, 40), "—", s.value, p.ink, DT_LEFT);
     }
     s.text(
         (c2 + 14, 138, card - 28, 20),
-        "Windows 系统计时",
+        tr(l, "Windows 系统计时", "Windows system times"),
         s.sm,
-        MUTED,
+        p.muted,
         DT_LEFT,
     );
 
     // GPU card
     let top = 182;
     let gpu_h = live_gpu_height(a.snap.gpus.len());
-    s.card(x, top, content, gpu_h, WHITE);
-    s.text((x + 14, top + 8, 120, 24), "图形适配器", s.md, INK, DT_LEFT);
+    s.card(x, top, content, gpu_h, p.card);
+    s.text(
+        (x + 14, top + 8, 150, 24),
+        tr(l, "图形适配器", "Graphics Adapters"),
+        s.md,
+        p.ink,
+        DT_LEFT,
+    );
     if a.snap.gpus.is_empty() {
         s.text(
             (x + 14, top + 34, content - 28, 24),
-            "未检测到硬件图形适配器",
+            tr(l, "未检测到硬件图形适配器", "No hardware graphics adapter detected"),
             s.sm,
-            MUTED,
+            p.muted,
             DT_LEFT,
         );
     } else {
-        let info = format!("共 {} 块 · — 表示未提供读数", a.snap.gpus.len());
+        let info = match l {
+            Lang::Zh => format!("共 {} 块 · — 表示未提供读数", a.snap.gpus.len()),
+            Lang::En => format!("{} detected · — unavailable", a.snap.gpus.len()),
+        };
         s.text(
             (
-                x + 116,
+                x + 166,
                 top + 8,
-                content - 130 - if a.snap.gpus.len() > 2 { 132 } else { 0 },
+                content - 180 - if a.snap.gpus.len() > 2 { 132 } else { 0 },
                 24,
             ),
             &info,
             s.sm,
-            MUTED,
+            p.muted,
             DT_LEFT,
         );
         let name_w = content - 265;
-        for (i, label) in ["负载", "功率", "温度"].iter().enumerate() {
+        let headers = match l {
+            Lang::Zh => ["负载", "功率", "温度"],
+            Lang::En => ["Load", "Power", "Temp"],
+        };
+        for (i, label) in headers.iter().enumerate() {
             s.text(
                 (x + name_w + 18 + i as i32 * 78, top + 32, 74, 20),
                 label,
                 s.sm,
-                MUTED,
+                p.muted,
                 DT_RIGHT,
             );
         }
         let page = a.page.min((a.snap.gpus.len() - 1) / 2);
         for (i, gpu) in a.snap.gpus.iter().skip(page * 2).take(2).enumerate() {
             let yy = top + 53 + i as i32 * 28;
-            s.line(x + 14, yy, x + content - 14, yy, BORDER);
-            s.text((x + 14, yy + 1, name_w, 26), &gpu.name, s.md, INK, DT_LEFT);
+            s.line(x + 14, yy, x + content - 14, yy, p.border);
+            s.text((x + 14, yy + 1, name_w, 26), &gpu.name, s.md, p.ink, DT_LEFT);
             for (j, (m, u)) in [(gpu.usage_pct, "%"), (gpu.power_w, "W"), (gpu.temp_c, "°C")]
                 .into_iter()
                 .enumerate()
             {
                 let color = if j == 2 {
                     match m {
-                        Some(t) if t >= 85.0 => DANGER,
-                        Some(t) if t >= 75.0 => WARN,
-                        _ => INK,
+                        Some(t) if t >= 85.0 => p.danger,
+                        Some(t) if t >= 75.0 => p.warn,
+                        _ => p.ink,
                     }
                 } else if m.is_none() {
-                    MUTED
+                    p.muted
                 } else {
-                    INK
+                    p.ink
                 };
                 s.text(
                     (x + name_w + 18 + j as i32 * 78, yy + 1, 74, 26),
@@ -1659,43 +2021,43 @@ unsafe fn live(s: &Surface, a: &App, w: i32, h: i32) {
 
     // Live 10-minute trend chart
     let y = top + gpu_h + 12;
-    s.card(x, y, content, h - y - 36, WHITE);
+    s.card(x, y, content, h - y - 36, p.card);
     s.text(
-        (x + 14, y + 8, 170, 24),
-        "近 10 分钟功率趋势",
+        (x + 14, y + 8, 220, 24),
+        tr(l, "近 10 分钟功率趋势", "Last 10 Minutes Trend"),
         s.md,
-        INK,
+        p.ink,
         DT_LEFT,
     );
     s.text(
-        (x + 14, y + 31, 240, 18),
-        "每 10 秒平均功率 · 悬停查看读数",
+        (x + 14, y + 31, 280, 18),
+        tr(l, "每 10 秒平均功率 · 悬停查看读数", "10s average · Hover to inspect"),
         s.sm,
-        MUTED,
+        p.muted,
         DT_LEFT,
     );
-    let has_gpu = a.trend.iter().any(|p| p.2.is_some());
+    let has_gpu = a.trend.iter().any(|pt| pt.2.is_some());
     if has_gpu {
         s.text(
             (x + content - 228, y + 10, 92, 22),
-            "●  整机功率",
+            tr(l, "●  整机功率", "●  System"),
             s.sm,
-            BLUE,
+            p.blue,
             DT_LEFT,
         );
         s.text(
             (x + content - 128, y + 10, 114, 22),
-            "●  显卡功率合计",
+            tr(l, "●  显卡功率合计", "●  GPU Total"),
             s.sm,
-            TEAL,
+            p.teal,
             DT_LEFT,
         );
     } else {
         s.text(
             (x + content - 108, y + 10, 94, 22),
-            "●  整机功率",
+            tr(l, "●  整机功率", "●  System"),
             s.sm,
-            BLUE,
+            p.blue,
             DT_RIGHT,
         );
     }
@@ -1714,19 +2076,19 @@ unsafe fn live(s: &Surface, a: &App, w: i32, h: i32) {
     for i in 0..=4 {
         let yy = chart.1 + chart.3 * i / 4;
         if i == 4 {
-            s.line(chart.0, yy, chart.0 + chart.2, yy, BORDER);
+            s.line(chart.0, yy, chart.0 + chart.2, yy, p.border);
         } else {
-            draw_dashed_hline(s, chart.0, chart.0 + chart.2, yy, rgb(186, 202, 224), 190);
+            draw_dashed_hline(s, chart.0, chart.0 + chart.2, yy, p.grid, 190);
         }
         s.text(
             (x + 4, yy - 9, 44, 18),
             &format!("{:.0} W", max * (4 - i) as f64 / 4.0),
             s.sm,
-            MUTED,
+            p.muted,
             DT_RIGHT,
         );
     }
-    let has_data = a.trend.iter().any(|p| p.1.is_some());
+    let has_data = a.trend.iter().any(|pt| pt.1.is_some());
     let count = a.trend.len().max(1) as f32;
     let x_for = |index: usize| {
         s.px(chart.0) as f32
@@ -1742,24 +2104,18 @@ unsafe fn live(s: &Surface, a: &App, w: i32, h: i32) {
     plot_xy_series(s, chart, &values, max, true);
     if !has_data {
         s.text(
-            (chart.0, chart.1, chart.2, chart.3),
-            "等待首批采样",
+            chart,
+            tr(l, "等待首批采样", "Waiting for first samples"),
             s.sm,
-            MUTED,
+            p.muted,
             DT_CENTER,
         );
     }
-    for (i, label) in [
-        "10 分钟前",
-        "8 分钟前",
-        "6 分钟前",
-        "4 分钟前",
-        "2 分钟前",
-        "现在",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let x_labels = match l {
+        Lang::Zh => ["10 分钟前", "8 分钟前", "6 分钟前", "4 分钟前", "2 分钟前", "现在"],
+        Lang::En => ["10m ago", "8m ago", "6m ago", "4m ago", "2m ago", "Now"],
+    };
+    for (i, label) in x_labels.into_iter().enumerate() {
         let tick_x = chart.0 + i as i32 * chart.2 / 5;
         let align = if i == 0 {
             DT_LEFT
@@ -1775,35 +2131,41 @@ unsafe fn live(s: &Surface, a: &App, w: i32, h: i32) {
         } else {
             tick_x - 40
         };
-        s.text((left, baseline + 6, 80, 18), label, s.sm, MUTED, align);
+        s.text((left, baseline + 6, 80, 18), label, s.sm, p.muted, align);
     }
 
     if let Some(index) = a.live_hover {
         if let Some(&(slot_ts, total, gpu)) = a.trend.get(index) {
             let hx = chart.0 + ((2 * index as i32 + 1) * chart.2) / (2 * a.trend.len().max(1) as i32);
-            s.line(hx, chart.1, hx, baseline, rgb(143, 169, 208));
+            s.line(hx, chart.1, hx, baseline, p.guide);
             let mut anchor_y = chart.1 + chart.3 / 2;
             if let Some(val) = total {
                 let yy = baseline - (chart.3 as f64 * (val / max).clamp(0.0, 1.0)).round() as i32;
-                draw_hover_marker(s, hx, yy, BLUE);
+                draw_hover_marker(s, hx, yy, p.blue);
                 anchor_y = yy;
             }
             if let Some(val) = gpu {
                 let yy = baseline - (chart.3 as f64 * (val / max).clamp(0.0, 1.0)).round() as i32;
-                draw_hover_marker(s, hx, yy, TEAL);
+                draw_hover_marker(s, hx, yy, p.teal);
             }
             let header = DateTime::from_timestamp(slot_ts, 0)
                 .map(|dt| dt.with_timezone(&Local).format("%H:%M:%S").to_string())
                 .unwrap_or_else(|| "—".to_string());
             let mut rows = Vec::new();
             if let Some(val) = total {
-                rows.push((BLUE, format!("●  整机  {val:.1} W")));
+                rows.push((
+                    p.blue,
+                    format!("●  {}  {val:.1} W", tr(l, "整机", "System")),
+                ));
             }
             if let Some(val) = gpu {
-                rows.push((TEAL, format!("●  显卡  {val:.1} W")));
+                rows.push((
+                    p.teal,
+                    format!("●  {}  {val:.1} W", tr(l, "显卡", "GPU")),
+                ));
             }
             if rows.is_empty() {
-                rows.push((MUTED, "该时刻无采样".to_string()));
+                rows.push((p.muted, tr(l, "该时刻无采样", "No sample").to_string()));
             }
             draw_tooltip(s, chart, hx, anchor_y, &header, &rows);
         }
@@ -1819,6 +2181,8 @@ unsafe fn history(s: &Surface, a: &App, w: i32, h: i32) {
 }
 
 unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
+    let p = s.pal;
+    let l = a.lang();
     let x = 24;
     let cw = w - 48;
     let first = a.first();
@@ -1834,55 +2198,67 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
     );
 
     // Top summary card
-    s.card(x, 66, cw, 76, TINT);
-    s.text((x + 16, 73, cw - 32, 20), &period, s.md, MUTED, DT_LEFT);
+    s.card(x, 66, cw, 76, p.tint);
+    s.text((x + 16, 73, cw - 32, 20), &period, s.md, p.muted, DT_LEFT);
     let total = if recorded != 0 {
         format!("{sum:.4}")
     } else {
         "—".to_string()
     };
     let tv_w = s.measure_width(&total, s.value);
-    s.text((x + 16, 95, tv_w + 6, 38), &total, s.value, BLUE, DT_LEFT);
+    s.text((x + 16, 95, tv_w + 6, 38), &total, s.value, p.blue, DT_LEFT);
     if recorded != 0 {
-        s.text((x + 20 + tv_w, 106, 48, 22), "kWh", s.unit, BLUE, DT_LEFT);
+        s.text((x + 20 + tv_w, 106, 48, 22), "kWh", s.unit, p.blue, DT_LEFT);
     }
     let right_note = if let Some(cost) = (recorded != 0).then(|| fmt_cost(sum, price)).flatten() {
-        format!("区间累计 · 有记录 {recorded} / {} 天 · 估算电费 {cost}", a.range)
+        match l {
+            Lang::Zh => format!("区间累计 · 有记录 {recorded} / {} 天 · 估算电费 {cost}", a.range),
+            Lang::En => format!("{recorded} / {} days recorded · Est. cost {cost}", a.range),
+        }
     } else {
-        format!("区间累计 · 有记录 {recorded} / {} 天", a.range)
+        match l {
+            Lang::Zh => format!("区间累计 · 有记录 {recorded} / {} 天", a.range),
+            Lang::En => format!("Period total · {recorded} / {} days recorded", a.range),
+        }
     };
     s.text(
         (x + 240, 106, cw - 256, 24),
         &right_note,
         s.sm,
-        MUTED,
+        p.muted,
         DT_RIGHT,
     );
 
     // Daily kWh stacked bar chart card
-    s.card(x, 192, cw, 136, WHITE);
-    s.text((x + 14, 199, 140, 20), "每日用电分布", s.md, INK, DT_LEFT);
+    s.card(x, 192, cw, 136, p.card);
+    s.text(
+        (x + 14, 199, 180, 20),
+        tr(l, "每日用电分布", "Daily Energy"),
+        s.md,
+        p.ink,
+        DT_LEFT,
+    );
     if has_battery {
         s.text(
             (x + cw - 196, 200, 82, 18),
-            "●  电池实测",
+            tr(l, "●  电池实测", "●  Battery"),
             s.sm,
-            TEAL,
+            p.teal,
             DT_RIGHT,
         );
         s.text(
             (x + cw - 108, 200, 94, 18),
-            "●  估算/其他",
+            tr(l, "●  估算/其他", "●  Est./Other"),
             s.sm,
-            rgb(47, 114, 224),
+            p.blue_line,
             DT_RIGHT,
         );
     } else {
         s.text(
             (x + cw - 120, 200, 106, 18),
-            "●  每日用电量",
+            tr(l, "●  每日用电量", "●  Daily kWh"),
             s.sm,
-            rgb(47, 114, 224),
+            p.blue_line,
             DT_RIGHT,
         );
     }
@@ -1899,16 +2275,9 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
     for i in 0..=2 {
         let yy = bar_rect.1 + bar_rect.3 * i / 2;
         if i == 2 {
-            s.line(bar_rect.0, yy, bar_rect.0 + bar_rect.2, yy, BORDER);
+            s.line(bar_rect.0, yy, bar_rect.0 + bar_rect.2, yy, p.border);
         } else {
-            draw_dashed_hline(
-                s,
-                bar_rect.0,
-                bar_rect.0 + bar_rect.2,
-                yy,
-                rgb(186, 202, 224),
-                190,
-            );
+            draw_dashed_hline(s, bar_rect.0, bar_rect.0 + bar_rect.2, yy, p.grid, 190);
         }
         let lbl = bar_max * (2 - i) as f64 / 2.0;
         let lbl_text = if bar_max < 0.2 {
@@ -1918,20 +2287,14 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
         } else {
             format!("{lbl:.0}")
         };
-        s.text(
-            (x + 6, yy - 8, 40, 16),
-            &lbl_text,
-            s.sm,
-            MUTED,
-            DT_RIGHT,
-        );
+        s.text((x + 6, yy - 8, 40, 16), &lbl_text, s.sm, p.muted, DT_RIGHT);
     }
     if recorded == 0 {
         s.text(
             bar_rect,
-            "此日期区间暂无用电记录",
+            tr(l, "此日期区间暂无用电记录", "No records in this date range"),
             s.sm,
-            MUTED,
+            p.muted,
             DT_CENTER,
         );
     } else {
@@ -1950,7 +2313,7 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
                     bar_rect.1,
                     (slot_w as i32).max(bw + 4),
                     bar_rect.3,
-                    rgb(238, 244, 255),
+                    p.row_hover,
                 );
             }
             if let Some(d) = a.days.get(&day) {
@@ -1969,25 +2332,25 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
                 let est_h = total_h.saturating_sub(batt_h);
                 let r = if bw >= 10 { 4 } else { 2 };
                 if est_h > 0 {
-                    let est_color = if hovered {
-                        rgb(22, 74, 174)
-                    } else {
-                        rgb(47, 114, 224)
-                    };
+                    let est_color = if hovered { p.blue } else { p.blue_line };
                     s.panel(bx, bar_base - total_h, bw, total_h, est_color, est_color, r);
                 }
                 if batt_h > 0 {
-                    let batt_color = if hovered {
-                        rgb(8, 96, 90)
-                    } else {
-                        TEAL
-                    };
-                    s.panel(bx, bar_base - batt_h, bw, batt_h, batt_color, batt_color, r.min(batt_h));
+                    let batt_color = p.teal;
+                    s.panel(
+                        bx,
+                        bar_base - batt_h,
+                        bw,
+                        batt_h,
+                        batt_color,
+                        batt_color,
+                        r.min(batt_h),
+                    );
                 }
             }
             if i % label_step == 0 || i == count - 1 {
                 let lbl = day.format("%m-%d").to_string();
-                s.text((cx - 24, bar_base + 4, 48, 16), &lbl, s.sm, MUTED, DT_CENTER);
+                s.text((cx - 24, bar_base + 4, 48, 16), &lbl, s.sm, p.muted, DT_CENTER);
             }
         }
         if let Some(i) = a.history_bar_hover {
@@ -1998,18 +2361,27 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
                 let mut tip_rows = Vec::new();
                 if let Some(d) = a.days.get(&day) {
                     let t = d.kwh + d.legacy_kwh;
-                    tip_rows.push((BLUE, format!("●  合计  {t:.4} kWh")));
+                    tip_rows.push((
+                        p.blue,
+                        format!("●  {}  {t:.4} kWh", tr(l, "合计", "Total")),
+                    ));
                     if let Some(cost) = fmt_cost(t, price) {
-                        tip_rows.push((MUTED, format!("    电费  ≈ {cost}")));
+                        tip_rows.push((p.muted, format!("    {}  ≈ {cost}", tr(l, "电费", "Cost"))));
                     }
                     if d.battery_kwh > 0.0 {
-                        tip_rows.push((TEAL, format!("●  电池  {:.4} kWh", d.battery_kwh)));
+                        tip_rows.push((
+                            p.teal,
+                            format!("●  {}  {:.4} kWh", tr(l, "电池", "Battery"), d.battery_kwh),
+                        ));
                     }
                     if d.seconds > 0.0 {
-                        tip_rows.push((MUTED, format!("    峰值  {:.1} W", d.peak_w)));
+                        tip_rows.push((
+                            p.muted,
+                            format!("    {}  {:.1} W", tr(l, "峰值", "Peak"), d.peak_w),
+                        ));
                     }
                 } else {
-                    tip_rows.push((MUTED, "当天无记录".to_string()));
+                    tip_rows.push((p.muted, tr(l, "当天无记录", "No record").to_string()));
                 }
                 draw_tooltip(s, bar_rect, cx, bar_base - 20, &header, &tip_rows);
             }
@@ -2018,13 +2390,13 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
 
     // History table card
     let (table_top, body_top, visible) = history_table_layout(h);
-    s.card(x, table_top, cw, h - table_top - 36, WHITE);
+    s.card(x, table_top, cw, h - table_top - 36, p.card);
     if recorded == 0 {
         s.text(
             (x + 12, table_top, cw - 24, h - table_top - 36),
-            "此日期区间暂无用电记录",
+            tr(l, "此日期区间暂无用电记录", "No records in this date range"),
             s.md,
-            MUTED,
+            p.muted,
             DT_CENTER,
         );
         return;
@@ -2034,24 +2406,24 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
     let show_cost = price.is_some();
     let cols: Vec<(i32, i32, &str, u32)> = if show_cost {
         vec![
-            (x + 14, cw * 17 / 100, "日期", DT_LEFT),
-            (x + 14 + cw * 17 / 100, cw * 15 / 100, "合计 kWh", DT_RIGHT),
-            (x + 14 + cw * 32 / 100, cw * 15 / 100, "电池实测 kWh", DT_RIGHT),
-            (x + 14 + cw * 47 / 100, cw * 12 / 100, "峰值 W", DT_RIGHT),
-            (x + 14 + cw * 59 / 100, cw * 16 / 100, "记录时长", DT_RIGHT),
-            (x + 14 + cw * 75 / 100, cw * 13 / 100, "估算电费", DT_RIGHT),
+            (x + 14, cw * 17 / 100, tr(l, "日期", "Date"), DT_LEFT),
+            (x + 14 + cw * 17 / 100, cw * 15 / 100, tr(l, "合计 kWh", "Total kWh"), DT_RIGHT),
+            (x + 14 + cw * 32 / 100, cw * 15 / 100, tr(l, "电池实测 kWh", "Battery kWh"), DT_RIGHT),
+            (x + 14 + cw * 47 / 100, cw * 12 / 100, tr(l, "峰值 W", "Peak W"), DT_RIGHT),
+            (x + 14 + cw * 59 / 100, cw * 16 / 100, tr(l, "记录时长", "Recorded"), DT_RIGHT),
+            (x + 14 + cw * 75 / 100, cw * 13 / 100, tr(l, "估算电费", "Est. Cost"), DT_RIGHT),
         ]
     } else {
         vec![
-            (x + 14, cw * 22 / 100, "日期", DT_LEFT),
-            (x + 14 + cw * 22 / 100, cw * 17 / 100, "合计 kWh", DT_RIGHT),
-            (x + 14 + cw * 39 / 100, cw * 17 / 100, "电池实测 kWh", DT_RIGHT),
-            (x + 14 + cw * 56 / 100, cw * 14 / 100, "峰值 W", DT_RIGHT),
-            (x + 14 + cw * 70 / 100, cw * 18 / 100, "记录时长", DT_RIGHT),
+            (x + 14, cw * 22 / 100, tr(l, "日期", "Date"), DT_LEFT),
+            (x + 14 + cw * 22 / 100, cw * 17 / 100, tr(l, "合计 kWh", "Total kWh"), DT_RIGHT),
+            (x + 14 + cw * 39 / 100, cw * 17 / 100, tr(l, "电池实测 kWh", "Battery kWh"), DT_RIGHT),
+            (x + 14 + cw * 56 / 100, cw * 14 / 100, tr(l, "峰值 W", "Peak W"), DT_RIGHT),
+            (x + 14 + cw * 70 / 100, cw * 18 / 100, tr(l, "记录时长", "Recorded"), DT_RIGHT),
         ]
     };
     for &(cx, col_w, label, align) in &cols {
-        s.text((cx, table_top + 6, col_w, 22), label, s.sm, MUTED, align);
+        s.text((cx, table_top + 6, col_w, 22), label, s.sm, p.muted, align);
     }
     let row_h = 28;
     for i in 0..visible.min(a.range as usize - page * visible) {
@@ -2059,16 +2431,16 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
         let d = a.days.get(&at);
         let yy = body_top + i as i32 * row_h;
         if d.is_some() && a.history_row_hover == Some(i) {
-            s.fill_rect(x + 6, yy + 1, cw - 12, row_h - 1, rgb(242, 247, 255));
+            s.fill_rect(x + 6, yy + 1, cw - 12, row_h - 1, p.row_hover);
         }
-        s.line(x + 12, yy, x + cw - 12, yy, BORDER);
+        s.line(x + 12, yy, x + cw - 12, yy, p.border);
         let secs = d.map_or(0, |d| d.seconds.round() as u64);
         let mut items = vec![
             format!(
                 "{}{}",
                 at.format("%m-%d"),
                 if d.is_some_and(|d| d.legacy_kwh > 0.0) {
-                    " · 旧版"
+                    tr(l, " · 旧版", " · Legacy")
                 } else {
                     ""
                 }
@@ -2092,20 +2464,32 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
                 (cx, yy + 1, col_w, row_h - 2),
                 &items[idx],
                 if idx == 1 { s.md } else { s.sm },
-                if d.is_some() { INK } else { MUTED },
+                if d.is_some() { p.ink } else { p.muted },
                 align,
             );
         }
         if d.is_some() {
             s.text(
-                (x + cw - 56, yy + 1, 44, row_h - 2),
-                "查看 ›",
+                (x + cw - 60, yy + 1, 48, row_h - 2),
+                tr(l, "查看 ›", "View ›"),
                 s.sm,
-                BLUE,
+                p.blue,
                 DT_RIGHT,
             );
         }
     }
+    let footer_txt = match l {
+        Lang::Zh => format!(
+            "第 {} / {} 页 · 峰值含估算 · 点击柱体或行查看当日详情",
+            page + 1,
+            pages
+        ),
+        Lang::En => format!(
+            "Page {} / {} · Peaks incl. estimates · Click bar or row for details",
+            page + 1,
+            pages
+        ),
+    };
     s.text(
         (
             x + 14,
@@ -2113,18 +2497,16 @@ unsafe fn history_list(s: &Surface, a: &App, w: i32, h: i32) {
             cw - 28 - if pages > 1 { 132 } else { 0 },
             22,
         ),
-        &format!(
-            "第 {} / {} 页 · 峰值含估算 · 点击柱体或行查看当日详情",
-            page + 1,
-            pages
-        ),
+        &footer_txt,
         s.sm,
-        MUTED,
+        p.muted,
         DT_LEFT,
     );
 }
 
 unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
+    let p = s.pal;
+    let l = a.lang();
     let x = 24;
     let cw = w - 48;
     let day = a.history_day.unwrap();
@@ -2137,19 +2519,24 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
     let start_sec = view.0 as f64 * 60.0;
     let span_sec = view_span as f64 * 60.0;
 
-    // Determine stats range: active selection takes priority, else zoomed view
     let stats_range = if let Some((from, to)) = a.detail_selection {
         let low = from.min(to).min(1440) as u32 * 60;
         let high = from.max(to).min(1440) as u32 * 60;
         (high > low).then_some((
-            format!("选区 {}–{}", format_clock(low, false), format_clock(high, false)),
+            format!(
+                "{} {}–{}",
+                tr(l, "选区", "Sel"),
+                format_clock(low, false),
+                format_clock(high, false)
+            ),
             low,
             high,
         ))
     } else if view != (0, 1440) {
         Some((
             format!(
-                "当前窗口 {}–{}",
+                "{} {}–{}",
+                tr(l, "窗口", "Win"),
                 format_clock(view.0 as u32 * 60, false),
                 format_clock(view.1 as u32 * 60, false)
             ),
@@ -2167,74 +2554,108 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
             .map(|st| st.avg_w);
 
     // Top summary card
-    s.card(x, 66, cw, 84, TINT);
+    s.card(x, 66, cw, 84, p.tint);
     s.text(
         (x + 16, 73, cw / 2, 20),
-        &format!("{} · 历史功率趋势", day.format("%Y.%m.%d")),
+        &format!(
+            "{} · {}",
+            day.format("%Y.%m.%d"),
+            tr(l, "历史功率趋势", "Power History")
+        ),
         s.md,
-        MUTED,
+        p.muted,
         DT_LEFT,
     );
     let secs = record.seconds.round() as u64;
     let duration = format_duration(secs);
     let day_meta = if record.seconds > 0.0 {
-        let base = format!("全天记录 {duration} · 峰值 {:.1} W", record.peak_w);
+        let base = match l {
+            Lang::Zh => format!("全天记录 {duration} · 峰值 {:.1} W", record.peak_w),
+            Lang::En => format!("Recorded {duration} · Peak {:.1} W", record.peak_w),
+        };
         if let Some(cost) = fmt_cost(total_day, price) {
-            format!("{base} · 估算电费 {cost}")
+            match l {
+                Lang::Zh => format!("{base} · 估算电费 {cost}"),
+                Lang::En => format!("{base} · Est. {cost}"),
+            }
         } else {
             base
         }
     } else if record.legacy_kwh > 0.0 {
-        "旧版记录仅保留日总用电".to_string()
+        tr(l, "旧版记录仅保留日总用电", "Legacy record stores daily total only").to_string()
     } else {
-        "当天暂无记录".to_string()
+        tr(l, "当天暂无记录", "No records for this day").to_string()
     };
-    s.text((x + cw / 2, 73, cw / 2 - 16, 20), &day_meta, s.sm, MUTED, DT_RIGHT);
+    s.text(
+        (x + cw / 2, 73, cw / 2 - 16, 20),
+        &day_meta,
+        s.sm,
+        p.muted,
+        DT_RIGHT,
+    );
 
     if has_day {
         let tv = format!("{total_day:.4}");
         let tv_w = s.measure_width(&tv, s.value);
-        s.text((x + 16, 97, tv_w + 6, 40), &tv, s.value, BLUE, DT_LEFT);
-        s.text((x + 20 + tv_w, 108, 48, 22), "kWh", s.unit, BLUE, DT_LEFT);
+        s.text((x + 16, 97, tv_w + 6, 40), &tv, s.value, p.blue, DT_LEFT);
+        s.text((x + 20 + tv_w, 108, 48, 22), "kWh", s.unit, p.blue, DT_LEFT);
     } else {
-        s.text((x + 16, 97, 120, 40), "—", s.value, BLUE, DT_LEFT);
+        s.text((x + 16, 97, 120, 40), "—", s.value, p.blue, DT_LEFT);
     }
 
     if let (Some((label, _, _)), Some(st)) = (&stats_range, window_stats) {
         let summary = if let Some(gpu_avg) = st.gpu_avg_w {
-            format!(
-                "{label}：均值 {:.1} W · 最低 {:.1} · 峰值 {:.1} · 显卡均值 {:.1} W · 约 {:.4} kWh",
-                st.avg_w, st.min_w, st.max_w, gpu_avg, st.kwh
-            )
+            match l {
+                Lang::Zh => format!(
+                    "{label}：均值 {:.1} W · 最低 {:.1} · 峰值 {:.1} · 显卡 {:.1} W · 约 {:.4} kWh",
+                    st.avg_w, st.min_w, st.max_w, gpu_avg, st.kwh
+                ),
+                Lang::En => format!(
+                    "{label}: Avg {:.1}W · Min {:.1} · Peak {:.1} · GPU {:.1}W · ~{:.4} kWh",
+                    st.avg_w, st.min_w, st.max_w, gpu_avg, st.kwh
+                ),
+            }
         } else {
-            format!(
-                "{label}：均值 {:.1} W · 最低 {:.1} · 峰值 {:.1} W · 约 {:.4} kWh",
-                st.avg_w, st.min_w, st.max_w, st.kwh
-            )
+            match l {
+                Lang::Zh => format!(
+                    "{label}：均值 {:.1} W · 最低 {:.1} · 峰值 {:.1} W · 约 {:.4} kWh",
+                    st.avg_w, st.min_w, st.max_w, st.kwh
+                ),
+                Lang::En => format!(
+                    "{label}: Avg {:.1}W · Min {:.1} · Peak {:.1}W · ~{:.4} kWh",
+                    st.avg_w, st.min_w, st.max_w, st.kwh
+                ),
+            }
         };
         let pill_w = (s.measure_width(&summary, s.sm) + 18).min(cw - 210).max(160);
         let pill_x = x + cw - 16 - pill_w;
-        s.panel(pill_x, 108, pill_w, 26, WHITE, rgb(186, 208, 240), 12);
+        s.panel(pill_x, 108, pill_w, 26, p.card, p.tip_border, 12);
         s.text(
             (pill_x + 9, 108, pill_w - 18, 26),
             &summary,
             s.sm,
-            BLUE,
+            p.blue,
             DT_CENTER,
         );
     }
 
-    // Action toolbar row (y = 160, h = 30) — ZOOM_SEL button sits cleanly here, never covering peaks!
+    // Action toolbar row (y = 160, h = 30)
+    let has_fallback = a.detail_data.iter().any(|pt| pt.is_fallback && pt.total_w.is_some());
     let resolution = if a.detail_step == DETAIL_STEP {
-        "每 10 秒平均功率"
+        if has_fallback {
+            tr(l, "10 秒明细（含分钟均值回退）", "10s detail (incl. 1m fallback)")
+        } else {
+            tr(l, "每 10 秒平均功率", "10s average power")
+        }
     } else {
-        "每分钟平均功率"
+        tr(l, "每分钟平均功率", "1m average power")
     };
     let res_text = if let Some((from, to)) = a.detail_selection {
         let low = from.min(to).min(1440) as u32 * 60;
         let high = from.max(to).min(1440) as u32 * 60;
         format!(
-            "{resolution} · 已选 {}–{}",
+            "{resolution} · {} {}–{}",
+            tr(l, "已选", "Sel"),
             format_clock(low, false),
             format_clock(high, false)
         )
@@ -2242,62 +2663,85 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
         resolution.to_string()
     };
     s.text(
-        (x + 2, 160, (cw - 350).max(160), 30),
+        (x + 2, 160, (cw - 480).max(140), 30),
         &res_text,
         s.sm,
         if a.detail_selection.is_some() {
-            BLUE
+            p.blue
+        } else if has_fallback {
+            p.warn
         } else {
-            MUTED
+            p.muted
         },
         DT_LEFT,
     );
 
     // Chart card (y = 200 .. h - 36)
-    let has_data = a.detail_data.iter().any(|point| point.1.is_some());
-    let has_gpu = a.detail_data.iter().any(|point| point.2.is_some());
+    let has_data = a.detail_data.iter().any(|pt| pt.total_w.is_some());
+    let has_gpu = a.detail_data.iter().any(|pt| pt.gpu_w.is_some());
+    let has_cpu = a.detail_data.iter().any(|pt| pt.cpu_pct.is_some());
+    let has_temp = a.detail_data.iter().any(|pt| pt.gpu_temp_c.is_some());
+    let show_cpu = a.detail_show_cpu && has_cpu;
+    let show_temp = a.detail_show_temp && has_temp;
+    let show_sec_axis = show_cpu || show_temp;
     let raw_max = a
         .detail_data
         .iter()
-        .flat_map(|(_, total, gpu)| total.iter().chain(gpu))
-        .copied()
+        .flat_map(|pt| pt.total_w.into_iter().chain(pt.gpu_w))
         .fold(10.0, f64::max);
     let max = nice_axis_max(raw_max);
 
     let y = 200;
-    s.card(x, y, cw, h - y - 36, WHITE);
-    s.text((x + 14, y + 8, 82, 24), "功率趋势", s.md, INK, DT_LEFT);
+    s.card(x, y, cw, h - y - 36, p.card);
     s.text(
-        (x + 90, y + 9, cw - 330, 22),
-        "拖动选区放大 · 滚轮缩放 · 双击重置 · Esc 返回",
-        s.sm,
-        MUTED,
+        (x + 14, y + 8, 88, 24),
+        tr(l, "功率趋势", "Power Trend"),
+        s.md,
+        p.ink,
         DT_LEFT,
     );
+    s.text(
+        (x + 104, y + 9, (cw - 390).max(100), 22),
+        tr(
+            l,
+            "拖动选区放大 · 滚轮缩放 · 双击重置 · Esc 返回",
+            "Drag to zoom · Wheel zoom · Dbl-click reset · Esc back",
+        ),
+        s.sm,
+        p.muted,
+        DT_LEFT,
+    );
+    let mut lx = x + cw - 16;
+    if show_temp {
+        lx -= 76;
+        s.text((lx, y + 9, 76, 22), "╌  GPU °C", s.sm, p.amber_line, DT_RIGHT);
+        lx -= 8;
+    }
+    if show_cpu {
+        lx -= 70;
+        s.text((lx, y + 9, 70, 22), "╌  CPU %", s.sm, p.purple, DT_RIGHT);
+        lx -= 8;
+    }
     if has_gpu {
+        lx -= 96;
         s.text(
-            (x + cw - 228, y + 9, 92, 22),
-            "●  整机功率",
+            (lx, y + 9, 96, 22),
+            tr(l, "●  显卡功率", "●  GPU W"),
             s.sm,
-            BLUE,
-            DT_LEFT,
-        );
-        s.text(
-            (x + cw - 128, y + 9, 114, 22),
-            "●  显卡功率合计",
-            s.sm,
-            TEAL,
-            DT_LEFT,
-        );
-    } else {
-        s.text(
-            (x + cw - 108, y + 9, 94, 22),
-            "●  整机功率",
-            s.sm,
-            BLUE,
+            p.teal,
             DT_RIGHT,
         );
+        lx -= 8;
     }
+    lx -= 88;
+    s.text(
+        (lx, y + 9, 88, 22),
+        tr(l, "●  整机功率", "●  System W"),
+        s.sm,
+        p.blue,
+        DT_RIGHT,
+    );
+
     let chart = detail_chart(w, h);
     if chart.3 < 26 {
         return;
@@ -2306,17 +2750,27 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
     for i in 0..=4 {
         let yy = chart.1 + chart.3 * i / 4;
         if i == 4 {
-            s.line(chart.0, yy, chart.0 + chart.2, yy, BORDER);
+            s.line(chart.0, yy, chart.0 + chart.2, yy, p.border);
         } else {
-            draw_dashed_hline(s, chart.0, chart.0 + chart.2, yy, rgb(186, 202, 224), 190);
+            draw_dashed_hline(s, chart.0, chart.0 + chart.2, yy, p.grid, 190);
         }
         s.text(
             (x + 4, yy - 9, 44, 18),
             &format!("{:.0} W", max * (4 - i) as f64 / 4.0),
             s.sm,
-            MUTED,
+            p.muted,
             DT_RIGHT,
         );
+        if show_sec_axis {
+            let unit = if show_cpu && !show_temp { "%" } else { "" };
+            s.text(
+                (chart.0 + chart.2 + 4, yy - 9, 36, 18),
+                &format!("{}{unit}", 25 * (4 - i)),
+                s.sm,
+                if show_cpu { p.purple } else { p.amber_line },
+                DT_LEFT,
+            );
+        }
     }
     if let Some((from, to)) = a.detail_selection {
         let left = minute_to_chart_x(from.min(to), chart, view);
@@ -2326,7 +2780,7 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
             let mut graphics = null_mut();
             if GdipCreateFromHDC(s.dc, &mut graphics) == 0 {
                 let mut brush: *mut GpSolidFill = null_mut();
-                if GdipCreateSolidFill(rgb_alpha(rgb(64, 126, 232), 30), &mut brush) == 0 {
+                if GdipCreateSolidFill(rgb_alpha(p.blue_line, 34), &mut brush) == 0 {
                     GdipFillRectangle(
                         graphics,
                         brush.cast(),
@@ -2339,8 +2793,8 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
                 }
                 GdipDeleteGraphics(graphics);
             }
-            s.line(left, chart.1, left, baseline, rgb(121, 165, 237));
-            s.line(right, chart.1, right, baseline, rgb(121, 165, 237));
+            s.line(left, chart.1, left, baseline, p.blue_line);
+            s.line(right, chart.1, right, baseline, p.blue_line);
         }
     }
     let chart_x_px = s.px(chart.0) as f32;
@@ -2348,30 +2802,67 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
     let points: Vec<_> = a
         .detail_data
         .iter()
-        .filter_map(|&(offset, total, gpu)| {
-            let seconds = offset as f64;
+        .filter_map(|pt| {
+            let seconds = pt.offset as f64;
             (seconds >= start_sec && seconds < start_sec + span_sec).then(|| {
                 (
                     chart_x_px + ((seconds - start_sec) / span_sec) as f32 * chart_w_px,
-                    total,
-                    gpu,
+                    pt.total_w,
+                    pt.gpu_w,
                 )
             })
         })
         .collect();
     plot_xy_series(s, chart, &points, max, false);
 
+    // Optional P2 secondary overlays (CPU % and GPU °C)
+    if show_cpu {
+        let cpu_pts: Vec<_> = a
+            .detail_data
+            .iter()
+            .filter_map(|pt| {
+                let seconds = pt.offset as f64;
+                (seconds >= start_sec && seconds < start_sec + span_sec).then(|| {
+                    (
+                        chart_x_px + ((seconds - start_sec) / span_sec) as f32 * chart_w_px,
+                        pt.cpu_pct,
+                    )
+                })
+            })
+            .collect();
+        plot_overlay_line(s, chart, &cpu_pts, 100.0, p.purple, true);
+    }
+    if show_temp {
+        let temp_pts: Vec<_> = a
+            .detail_data
+            .iter()
+            .filter_map(|pt| {
+                let seconds = pt.offset as f64;
+                (seconds >= start_sec && seconds < start_sec + span_sec).then(|| {
+                    (
+                        chart_x_px + ((seconds - start_sec) / span_sec) as f32 * chart_w_px,
+                        pt.gpu_temp_c,
+                    )
+                })
+            })
+            .collect();
+        plot_overlay_line(s, chart, &temp_pts, 100.0, p.amber_line, true);
+    }
+
     // Subtle dashed horizontal average reference line
     if let Some(avg_w) = window_stats.map(|st| st.avg_w).or(visible_avg) {
         if avg_w > 0.0 && avg_w <= max {
             let avg_y = baseline - (chart.3 as f64 * avg_w / max).round() as i32;
-            draw_dashed_hline(s, chart.0, chart.0 + chart.2, avg_y, BLUE, 130);
-            let lbl = format!("均值 {avg_w:.1} W");
+            draw_dashed_hline(s, chart.0, chart.0 + chart.2, avg_y, p.blue, 140);
+            let lbl = match l {
+                Lang::Zh => format!("均值 {avg_w:.1} W"),
+                Lang::En => format!("Avg {avg_w:.1} W"),
+            };
             s.text(
                 (chart.0 + chart.2 - 90, (avg_y - 16).max(chart.1), 88, 16),
                 &lbl,
                 s.sm,
-                BLUE,
+                p.blue,
                 DT_RIGHT,
             );
         }
@@ -2379,14 +2870,17 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
 
     if !has_data {
         let message = if record.legacy_kwh > 0.0 && view == (0, 1440) {
-            "这天只有旧版日总量，暂无细分功率样本"
+            tr(
+                l,
+                "这天只有旧版日总量，暂无细分功率样本",
+                "Legacy record stores daily total only",
+            )
         } else {
-            "当前时间范围暂无采样"
+            tr(l, "当前时间范围暂无采样", "No samples in this time range")
         };
-        s.text(chart, message, s.sm, MUTED, DT_CENTER);
+        s.text(chart, message, s.sm, p.muted, DT_CENTER);
     }
 
-    // Even nice X-axis ticks
     let ticks = compute_nice_x_ticks(view.0, view.1);
     let tick_count = ticks.len();
     for (i, &minute) in ticks.iter().enumerate() {
@@ -2406,40 +2900,73 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
             tick_x - 28
         };
         let label = format_clock(minute as u32 * 60, false);
-        s.text((left, baseline + 6, 56, 18), &label, s.sm, MUTED, align);
+        s.text((left, baseline + 6, 56, 18), &label, s.sm, p.muted, align);
     }
 
     if let Some(index) = a.detail_hover {
-        if let Some(&(offset, total, gpu)) = a.detail_data.get(index) {
-            let seconds = offset as f64;
+        if let Some(pt) = a.detail_data.get(index) {
+            let seconds = pt.offset as f64;
             if seconds >= start_sec && seconds < start_sec + span_sec {
                 let hx =
                     chart.0 + ((seconds - start_sec) / span_sec * chart.2 as f64).round() as i32;
-                s.line(hx, chart.1, hx, baseline, rgb(143, 169, 208));
+                s.line(hx, chart.1, hx, baseline, p.guide);
                 let mut anchor_y = chart.1 + chart.3 / 2;
-                if let Some(val) = total {
-                    let yy = baseline - (chart.3 as f64 * (val / max).clamp(0.0, 1.0)).round() as i32;
-                    draw_hover_marker(s, hx, yy, BLUE);
+                if let Some(val) = pt.total_w {
+                    let yy =
+                        baseline - (chart.3 as f64 * (val / max).clamp(0.0, 1.0)).round() as i32;
+                    draw_hover_marker(s, hx, yy, p.blue);
                     anchor_y = yy;
                 }
-                if let Some(val) = gpu {
-                    let yy = baseline - (chart.3 as f64 * (val / max).clamp(0.0, 1.0)).round() as i32;
-                    draw_hover_marker(s, hx, yy, TEAL);
+                if let Some(val) = pt.gpu_w {
+                    let yy =
+                        baseline - (chart.3 as f64 * (val / max).clamp(0.0, 1.0)).round() as i32;
+                    draw_hover_marker(s, hx, yy, p.teal);
                 }
-                let header = format_clock(offset, a.detail_step == DETAIL_STEP);
+                let header = format_clock(pt.offset, a.detail_step == DETAIL_STEP);
                 let mut rows = Vec::new();
-                if let Some(val) = total {
-                    rows.push((BLUE, format!("●  整机  {val:.1} W")));
+                if let Some(val) = pt.total_w {
+                    rows.push((
+                        p.blue,
+                        format!("●  {}  {val:.1} W", tr(l, "整机", "System")),
+                    ));
                 }
-                if let Some(val) = gpu {
-                    let suffix = total
+                if let Some(val) = pt.gpu_w {
+                    let suffix = pt
+                        .total_w
                         .filter(|&t| t > 0.0)
                         .map(|t| format!(" ({:.0}%)", (val / t * 100.0).clamp(0.0, 100.0)))
                         .unwrap_or_default();
-                    rows.push((TEAL, format!("●  显卡  {val:.1} W{suffix}")));
+                    rows.push((
+                        p.teal,
+                        format!("●  {}  {val:.1} W{suffix}", tr(l, "显卡", "GPU")),
+                    ));
+                }
+                if let Some(cpu) = pt.cpu_pct {
+                    rows.push((p.purple, format!("●  CPU  {cpu:.1}%")));
+                }
+                if let Some(temp) = pt.gpu_temp_c {
+                    rows.push((p.amber_line, format!("●  GPU  {temp:.1} °C")));
+                }
+                if let Some(bf) = pt.battery_frac {
+                    let src = if bf >= 0.99 {
+                        tr(l, "电池实测", "Battery")
+                    } else if bf > 0.01 {
+                        tr(l, "电池/估算混合", "Mixed")
+                    } else {
+                        tr(l, "交流估算", "AC Est.")
+                    };
+                    let tag = if pt.is_fallback {
+                        format!(
+                            "{src} · {}",
+                            tr(l, "分钟均值", "1m avg")
+                        )
+                    } else {
+                        src.to_string()
+                    };
+                    rows.push((p.muted, tag));
                 }
                 if rows.is_empty() {
-                    rows.push((MUTED, "该时刻无采样".to_string()));
+                    rows.push((p.muted, tr(l, "该时刻无采样", "No sample").to_string()));
                 }
                 draw_tooltip(s, chart, hx, anchor_y, &header, &rows);
             }
@@ -2448,144 +2975,304 @@ unsafe fn history_detail(s: &Surface, a: &App, w: i32, h: i32) {
 }
 
 unsafe fn settings_page(s: &Surface, a: &App, w: i32, h: i32) {
+    let p = s.pal;
+    let l = a.lang();
     let x = 24;
     let cw = w - 48;
 
-    // Card 1: Startup & Tray (y = 64, h = 172 -> bottom 236)
-    s.card(x, 64, cw, 172, WHITE);
-    s.text((x + 18, 71, cw - 200, 21), "启动与托盘", s.md, INK, DT_LEFT);
-    s.text(
-        (x + cw - 190, 72, 172, 19),
-        "当前用户设置 · 立即生效",
-        s.sm,
-        MUTED,
-        DT_RIGHT,
-    );
-    let rows = [
-        ("开机自动启动", "登录 Windows 后自动在系统托盘运行，无需管理员权限。"),
-        ("启动时隐藏到托盘", "手动打开程序时不弹出主窗口，点击托盘图标即可显示。"),
-        (
-            "关闭窗口时保留在托盘",
-            "关闭按钮只隐藏窗口；完全退出请使用托盘菜单的「退出」。",
-        ),
-    ];
-    for (i, (title, description)) in rows.iter().enumerate() {
-        let top = 96 + i as i32 * 46;
-        s.line(x + 14, top, x + cw - 14, top, BORDER);
-        s.text((x + 18, top + 4, cw - 170, 20), title, s.md, INK, DT_LEFT);
-        s.text(
-            (x + 18, top + 24, cw - 170, 18),
-            description,
-            s.sm,
-            MUTED,
-            DT_LEFT,
-        );
-    }
+    // Sub-tabs row lives at y = 66, h = 28 (cards start at y = 104)
+    match a.settings_tab {
+        SettingsTab::General => {
+            // Card 1: Startup & Tray (y = 104, h = 186)
+            s.card(x, 104, cw, 186, p.card);
+            s.text(
+                (x + 18, 112, cw - 210, 22),
+                tr(l, "启动与托盘", "Startup & Tray"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            s.text(
+                (x + cw - 200, 113, 182, 20),
+                tr(l, "当前用户设置 · 立即生效", "Per-user · Applies immediately"),
+                s.sm,
+                p.muted,
+                DT_RIGHT,
+            );
+            let rows = match l {
+                Lang::Zh => [
+                    ("开机自动启动", "登录 Windows 后自动在系统托盘运行，无需管理员权限。"),
+                    ("启动时隐藏到托盘", "手动打开程序时不弹出主窗口，点击托盘图标即可显示。"),
+                    ("关闭窗口时保留在托盘", "关闭按钮只隐藏窗口；完全退出请使用托盘菜单的「退出」。"),
+                ],
+                Lang::En => [
+                    ("Launch at sign-in", "Start in the system tray when signing in (no admin needed)."),
+                    ("Start hidden to tray", "Keep the main window hidden on launch; click tray icon to open."),
+                    ("Close button minimizes to tray", "Closing hides the window; use tray menu 'Exit' to quit."),
+                ],
+            };
+            for (i, (title, description)) in rows.iter().enumerate() {
+                let top = 140 + i as i32 * 49;
+                s.line(x + 14, top, x + cw - 14, top, p.border);
+                s.text((x + 18, top + 5, cw - 170, 21), title, s.md, p.ink, DT_LEFT);
+                s.text(
+                    (x + 18, top + 26, cw - 170, 18),
+                    description,
+                    s.sm,
+                    p.muted,
+                    DT_LEFT,
+                );
+            }
 
-    // Card 2: Electricity Price & Estimation Model (y = 246, h = 200 -> bottom 446)
-    s.card(x, 246, cw, 200, WHITE);
-    s.text(
-        (x + 18, 253, 180, 22),
-        "电价与估算模型",
-        s.md,
-        INK,
-        DT_LEFT,
-    );
-    // Row 1: Electricity price (y = 282..326)
-    s.line(x + 14, 282, x + cw - 14, 282, BORDER);
-    s.text(
-        (x + 18, 286, cw - 200, 19),
-        "电价（元 / kWh）",
-        s.md,
-        INK,
-        DT_LEFT,
-    );
-    s.text(
-        (x + 18, 305, cw - 200, 17),
-        "留空或填 0 表示不显示费用估算；支持小数。",
-        s.sm,
-        MUTED,
-        DT_LEFT,
-    );
+            // Card 2: Tray icon & Floating Mini Bar (y = 302, h = 136)
+            s.card(x, 302, cw, 136, p.card);
+            s.text(
+                (x + 18, 310, cw - 36, 22),
+                tr(l, "托盘数字与悬浮条", "Live Tray & Mini Bar"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            let rows2 = match l {
+                Lang::Zh => [
+                    ("托盘显示实时功耗数字", "在任务栏托盘区域直接显示当前整机瓦数（关闭恢复闪电图标）。"),
+                    ("桌面置顶迷你悬浮条", "显示轻量圆角悬浮条（瓦数 / CPU / GPU 温度），可拖动，双击打开主窗口。"),
+                ],
+                Lang::En => [
+                    ("Numeric wattage tray icon", "Show live wattage directly in the tray (off restores app icon)."),
+                    ("Always-on-top mini bar", "Compact draggable pill showing W / CPU / GPU temp; double-click to open."),
+                ],
+            };
+            for (i, (title, description)) in rows2.iter().enumerate() {
+                let top = 338 + i as i32 * 49;
+                s.line(x + 14, top, x + cw - 14, top, p.border);
+                s.text((x + 18, top + 5, cw - 170, 21), title, s.md, p.ink, DT_LEFT);
+                s.text(
+                    (x + 18, top + 26, cw - 170, 18),
+                    description,
+                    s.sm,
+                    p.muted,
+                    DT_LEFT,
+                );
+            }
 
-    // Row 2: Form factor (y = 326..372)
-    s.line(x + 14, 326, x + cw - 14, 326, BORDER);
-    s.text((x + 18, 331, 240, 19), "设备形态", s.md, INK, DT_LEFT);
-    s.text(
-        (x + 18, 350, 280, 17),
-        "用于估算默认功耗（自动按是否带电池判断）。",
-        s.sm,
-        MUTED,
-        DT_LEFT,
-    );
+            // Card 3: Appearance & Language (y = 450, h = max(124, h - 486))
+            s.card(x, 450, cw, (h - 486).max(124), p.card);
+            s.text(
+                (x + 18, 458, cw - 36, 22),
+                tr(l, "外观与语言", "Appearance & Language"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            s.line(x + 14, 486, x + cw - 14, 486, p.border);
+            s.text(
+                (x + 18, 492, 240, 20),
+                tr(l, "界面主题", "Theme"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            s.text(
+                (x + 18, 511, 280, 18),
+                tr(l, "支持浅色、深色或跟随 Windows 系统。", "Light, dark, or follow Windows."),
+                s.sm,
+                p.muted,
+                DT_LEFT,
+            );
+            s.line(x + 14, 535, x + cw - 14, 535, p.border);
+            s.text(
+                (x + 18, 541, 240, 20),
+                tr(l, "界面语言", "Language"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            s.text(
+                (x + 18, 560, 280, 18),
+                tr(l, "即时切换简体中文与 English。", "Switch instantly between Chinese and English."),
+                s.sm,
+                p.muted,
+                DT_LEFT,
+            );
+        }
+        SettingsTab::ModelData => {
+            // Card 1: Price & Estimation Model (y = 104, h = 212)
+            s.card(x, 104, cw, 212, p.card);
+            s.text(
+                (x + 18, 112, 220, 22),
+                tr(l, "电价与估算模型", "Pricing & Power Model"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            s.line(x + 14, 142, x + cw - 14, 142, p.border);
+            s.text(
+                (x + 18, 147, cw - 200, 20),
+                tr(l, "电价（元 / kWh）", "Unit Price (per kWh)"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            s.text(
+                (x + 18, 167, cw - 200, 18),
+                tr(l, "留空或填 0 表示不显示费用估算；支持小数。", "Leave empty or 0 to hide cost estimates."),
+                s.sm,
+                p.muted,
+                DT_LEFT,
+            );
+            s.line(x + 14, 190, x + cw - 14, 190, p.border);
+            s.text(
+                (x + 18, 195, 240, 20),
+                tr(l, "设备形态", "Form Factor"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            s.text(
+                (x + 18, 215, (cw - 246).max(260), 18),
+                tr(l, "用于估算默认功耗（自动按是否带电池判断）。", "Sets default model wattage (auto checks battery)."),
+                s.sm,
+                p.muted,
+                DT_LEFT,
+            );
+            s.line(x + 14, 240, x + cw - 14, 240, p.border);
+            s.text(
+                (x + 18, 249, 200, 20),
+                tr(l, "交流估算参数（W）", "AC Model Watts (W)"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            let (def_base, def_cpu, def_gpu) =
+                PowerModelInputs::defaults(a.snap.model_inputs.laptop);
+            let model_note = match l {
+                Lang::Zh => format!(
+                    "当前生效：基础 {:.0} W · CPU 满载 {:.0} W · GPU 满载 {:.0} W（留空用默认 {:.0}/{:.0}/{:.0}）",
+                    a.snap.model_inputs.base_w,
+                    a.snap.model_inputs.cpu_load_w,
+                    a.snap.model_inputs.gpu_load_w,
+                    def_base,
+                    def_cpu,
+                    def_gpu
+                ),
+                Lang::En => format!(
+                    "Active: Base {:.0}W · CPU {:.0}W · GPU {:.0}W (empty = defaults {:.0}/{:.0}/{:.0})",
+                    a.snap.model_inputs.base_w,
+                    a.snap.model_inputs.cpu_load_w,
+                    a.snap.model_inputs.gpu_load_w,
+                    def_base,
+                    def_cpu,
+                    def_gpu
+                ),
+            };
+            s.text(
+                (x + 18, 287, cw - 36, 18),
+                &model_note,
+                s.sm,
+                p.muted,
+                DT_LEFT,
+            );
+            let field_start = x + cw - 18 - 3 * 136 + 8;
+            let labels = match l {
+                Lang::Zh => ["基础功耗", "CPU 满载", "GPU 满载"],
+                Lang::En => ["Base", "CPU Max", "GPU Max"],
+            };
+            for (i, label) in labels.iter().enumerate() {
+                let fx = field_start + i as i32 * 136;
+                s.text((fx - 60, 250, 56, 24), label, s.sm, p.muted, DT_RIGHT);
+            }
 
-    // Row 3: Watts parameters (y = 372..446)
-    s.line(x + 14, 372, x + cw - 14, 372, BORDER);
-    s.text(
-        (x + 18, 381, 200, 20),
-        "交流估算参数（W）",
-        s.md,
-        INK,
-        DT_LEFT,
-    );
-    let (def_base, def_cpu, def_gpu) = PowerModelInputs::defaults(a.snap.model_inputs.laptop);
-    let model_note = format!(
-        "当前生效：基础 {:.0} W · CPU 满载 {:.0} W · GPU 满载 {:.0} W（留空使用默认值 {:.0}/{:.0}/{:.0}）",
-        a.snap.model_inputs.base_w,
-        a.snap.model_inputs.cpu_load_w,
-        a.snap.model_inputs.gpu_load_w,
-        def_base,
-        def_cpu,
-        def_gpu
-    );
-    s.text(
-        (x + 18, 419, cw - 36, 18),
-        &model_note,
-        s.sm,
-        MUTED,
-        DT_LEFT,
-    );
-    let field_start = x + cw - 18 - 3 * 136 + 8;
-    for (i, label) in ["基础功耗", "CPU 满载", "GPU 满载"].iter().enumerate() {
-        let fx = field_start + i as i32 * 136;
-        s.text((fx - 60, 382, 56, 24), label, s.sm, MUTED, DT_RIGHT);
-    }
-
-    // Card 3: Data & Storage (y = 456, fits cleanly even at minimum client height ~611!)
-    let storage_h = (h - 492).max(112);
-    s.card(x, 456, cw, storage_h, WHITE);
-    s.text((x + 18, 463, 160, 24), "数据与存储", s.md, INK, DT_LEFT);
-    let directory = EnergyState::data_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| "无法取得本机数据目录".to_string());
-    s.text(
-        (x + 18, 495, cw - 154, 19),
-        &format!("本机数据库 · {directory}"),
-        s.sm,
-        MUTED,
-        DT_LEFT,
-    );
-    s.text(
-        (x + 18, 516, cw - 36, 19),
-        "用电记录、曲线明细和界面设置均保存在本机，不会上传。",
-        s.sm,
-        MUTED,
-        DT_LEFT,
-    );
-    let (notice, color) = a.settings_notice.as_ref().map_or_else(
-        || ("开机自启也可以从托盘菜单快速切换。".to_string(), MUTED),
-        |notice| {
-            (
-                notice.clone(),
-                if a.settings_notice_ok {
-                    OK_GREEN
-                } else {
-                    WARN
+            // Card 2: Data, Retention & Export (y = 330, h = max(220, h - 366))
+            s.card(x, 330, cw, (h - 366).max(220), p.card);
+            s.text(
+                (x + 18, 338, 180, 24),
+                tr(l, "数据与存储", "Data & Storage"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            let size_str = a
+                .db_size_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "—".to_string());
+            let directory = EnergyState::data_dir()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "—".to_string());
+            s.text(
+                (x + 18, 372, cw - 154, 20),
+                &format!(
+                    "{} · {directory} ({size_str})",
+                    tr(l, "本机数据库", "Database")
+                ),
+                s.sm,
+                p.muted,
+                DT_LEFT,
+            );
+            s.line(x + 14, 404, x + cw - 14, 404, p.border);
+            s.text(
+                (x + 18, 412, cw - 240, 20),
+                tr(l, "10 秒明细保留周期", "10s Detail Retention"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            s.text(
+                (x + 18, 433, cw - 240, 18),
+                tr(
+                    l,
+                    "自动清理仅删除过期 10 秒明细，每日总用电永久保留。",
+                    "Pruning removes expired 10s rows only; daily totals stay forever.",
+                ),
+                s.sm,
+                p.muted,
+                DT_LEFT,
+            );
+            s.line(x + 14, 464, x + cw - 14, 464, p.border);
+            s.text(
+                (x + 18, 472, cw - 260, 20),
+                tr(l, "导出每日汇总", "Export Daily Summary"),
+                s.md,
+                p.ink,
+                DT_LEFT,
+            );
+            s.text(
+                (x + 18, 493, cw - 260, 18),
+                tr(
+                    l,
+                    "导出为 UTF-8 CSV（Excel 兼容）或 JSON 到数据目录 exports\\。",
+                    "Saves UTF-8 CSV or JSON into exports\\ inside data folder.",
+                ),
+                s.sm,
+                p.muted,
+                DT_LEFT,
+            );
+            let (notice, color) = a.settings_notice.as_ref().map_or_else(
+                || {
+                    (
+                        tr(
+                            l,
+                            "所有数据均保存在本机 SQLite，不会发起任何网络请求。",
+                            "All data stays local in SQLite with zero network requests.",
+                        )
+                        .to_string(),
+                        p.muted,
+                    )
                 },
-            )
-        },
-    );
-    s.text((x + 18, 537, cw - 36, 19), &notice, s.sm, color, DT_LEFT);
+                |notice| {
+                    (
+                        notice.clone(),
+                        if a.settings_notice_ok {
+                            p.ok_green
+                        } else {
+                            p.warn
+                        },
+                    )
+                },
+            );
+            s.text((x + 18, 526, cw - 36, 20), &notice, s.sm, color, DT_LEFT);
+        }
+    }
 }
 
 unsafe fn layout(hwnd: HWND, a: &mut App) {
@@ -2597,9 +3284,12 @@ unsafe fn layout(hwnd: HWND, a: &mut App) {
     a.fonts.ensure(dpi);
     let btn_font = a.fonts.btn;
     let edit_font = a.fonts.sm;
+    let l = a.lang();
     let n = a.snap.gpus.len();
     let history = a.history();
     let settings = a.view == View::Settings;
+    let set_gen = settings && a.settings_tab == SettingsTab::General;
+    let set_mod = settings && a.settings_tab == SettingsTab::ModelData;
     let detail = history && a.history_day.is_some();
     let (_, _, visible) = history_table_layout(h);
     let pages = if history {
@@ -2611,18 +3301,22 @@ unsafe fn layout(hwnd: HWND, a: &mut App) {
     };
     a.page = a.page.min(pages - 1);
 
-    // Unified header nav tabs (no trailing ·)
-    for (id, left, width, title) in [
-        (LIVE, 148, 86, "实时总览"),
-        (HISTORY, 242, 86, "用电历史"),
-        (SETTINGS, 336, 70, "设置"),
+    // Unified header nav tabs
+    let tab_base = match l {
+        Lang::Zh => 148,
+        Lang::En => 168,
+    };
+    for (id, offset, width, title) in [
+        (LIVE, 0, 82, tr(l, "实时总览", "Live")),
+        (HISTORY, 90, 86, tr(l, "用电历史", "History")),
+        (SETTINGS, 184, 78, tr(l, "设置", "Settings")),
     ] {
         let ctrl = a.controls[id - LIVE];
         SetWindowTextW(ctrl, wide(title).as_ptr());
         SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
         MoveWindow(
             ctrl,
-            scale(left, dpi),
+            scale(tab_base + offset, dpi),
             scale(16, dpi),
             scale(width, dpi),
             scale(30, dpi),
@@ -2633,44 +3327,41 @@ unsafe fn layout(hwnd: HWND, a: &mut App) {
 
     // History list filters (y = 152, h = 30)
     let filters = [
-        (LAST_7, 24, 72, "7 天"),
-        (LAST_30, 104, 76, "30 天"),
-        (PREV, 188, 86, "上一周期"),
-        (NEXT, 282, 86, "下一周期"),
+        (LAST_7, 24, 72, tr(l, "7 天", "7 Days")),
+        (LAST_30, 104, 76, tr(l, "30 天", "30 Days")),
+        (PREV, 188, 86, tr(l, "上一周期", "Prev")),
+        (NEXT, 282, 86, tr(l, "下一周期", "Next")),
     ];
     for (id, x, width, label) in filters {
         let ctrl = a.controls[id - LIVE];
         SetWindowTextW(ctrl, wide(label).as_ptr());
         SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
-        MoveWindow(
-            ctrl,
-            scale(x, dpi),
-            scale(152, dpi),
-            scale(width, dpi),
-            scale(30, dpi),
-            1,
-        );
+        MoveWindow(ctrl, scale(x, dpi), scale(152, dpi), scale(width, dpi), scale(30, dpi), 1);
         ShowWindow(ctrl, if history && !detail { SW_SHOW } else { SW_HIDE });
     }
 
-    // History detail action toolbar (y = 160, h = 30) — outside chart plot!
-    let ctrl = a.controls[RESET_VIEW - LIVE];
-    SetWindowTextW(ctrl, wide("重置视图").as_ptr());
-    SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
+    // History detail action toolbar (y = 160, h = 30)
+    let back_ctrl = a.controls[BACK_LIST - LIVE];
+    SetWindowTextW(back_ctrl, wide(tr(l, "返回列表", "Back")).as_ptr());
+    SendMessageW(back_ctrl, WM_SETFONT, btn_font as usize, 1);
+    MoveWindow(back_ctrl, scale(w - 24 - 92, dpi), scale(160, dpi), scale(92, dpi), scale(30, dpi), 1);
+    ShowWindow(back_ctrl, if detail { SW_SHOW } else { SW_HIDE });
+
+    let mut right_cursor = w - 24 - 92 - 8;
+    let reset_ctrl = a.controls[RESET_VIEW - LIVE];
+    SetWindowTextW(reset_ctrl, wide(tr(l, "重置视图", "Reset")).as_ptr());
+    SendMessageW(reset_ctrl, WM_SETFONT, btn_font as usize, 1);
     let show_reset = detail && a.detail_view != (0, 1440);
-    EnableWindow(ctrl, if show_reset { 1 } else { 0 });
-    MoveWindow(
-        ctrl,
-        scale(w - 24 - 92 - 8 - 88, dpi),
-        scale(160, dpi),
-        scale(88, dpi),
-        scale(30, dpi),
-        1,
-    );
-    ShowWindow(ctrl, if show_reset { SW_SHOW } else { SW_HIDE });
+    EnableWindow(reset_ctrl, if show_reset { 1 } else { 0 });
+    if show_reset {
+        right_cursor -= 86;
+        MoveWindow(reset_ctrl, scale(right_cursor, dpi), scale(160, dpi), scale(86, dpi), scale(30, dpi), 1);
+        right_cursor -= 8;
+    }
+    ShowWindow(reset_ctrl, if show_reset { SW_SHOW } else { SW_HIDE });
 
     let zoom = a.controls[ZOOM_SEL - LIVE];
-    SetWindowTextW(zoom, wide("放大到所选").as_ptr());
+    SetWindowTextW(zoom, wide(tr(l, "放大到所选", "Zoom Selection")).as_ptr());
     SendMessageW(zoom, WM_SETFONT, btn_font as usize, 1);
     let mut show_zoom = false;
     if detail && !a.detail_dragging {
@@ -2678,44 +3369,44 @@ unsafe fn layout(hwnd: HWND, a: &mut App) {
             let (start, end) = normalized_selection(from, to);
             let current = a.detail_view.1.saturating_sub(a.detail_view.0);
             if end - start >= MIN_ZOOM_MINUTES && end - start < current {
-                let width = 118;
-                let right_limit = if show_reset {
-                    w - 24 - 92 - 8 - 88 - 8
-                } else {
-                    w - 24 - 92 - 8
-                };
-                let bx = (right_limit - width).max(240);
-                MoveWindow(
-                    zoom,
-                    scale(bx, dpi),
-                    scale(160, dpi),
-                    scale(width, dpi),
-                    scale(30, dpi),
-                    1,
-                );
+                let zw = match l { Lang::Zh => 118, Lang::En => 138 };
+                right_cursor -= zw;
+                MoveWindow(zoom, scale(right_cursor, dpi), scale(160, dpi), scale(zw, dpi), scale(30, dpi), 1);
+                right_cursor -= 8;
                 show_zoom = true;
             }
         }
     }
     ShowWindow(zoom, if show_zoom { SW_SHOW } else { SW_HIDE });
 
-    let ctrl = a.controls[BACK_LIST - LIVE];
-    SetWindowTextW(ctrl, wide("返回列表").as_ptr());
-    SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
-    MoveWindow(
-        ctrl,
-        scale(w - 24 - 92, dpi),
-        scale(160, dpi),
-        scale(92, dpi),
-        scale(30, dpi),
-        1,
-    );
-    ShowWindow(ctrl, if detail { SW_SHOW } else { SW_HIDE });
+    // P2 detail overlay toggles (CPU % / GPU °C)
+    let has_cpu = a.detail_data.iter().any(|pt| pt.cpu_pct.is_some());
+    let has_temp = a.detail_data.iter().any(|pt| pt.gpu_temp_c.is_some());
+    let temp_ctrl = a.controls[TOGGLE_TEMP - LIVE];
+    SetWindowTextW(temp_ctrl, wide("GPU °C").as_ptr());
+    SendMessageW(temp_ctrl, WM_SETFONT, btn_font as usize, 1);
+    let show_temp_btn = detail && has_temp;
+    if show_temp_btn {
+        right_cursor -= 68;
+        MoveWindow(temp_ctrl, scale(right_cursor, dpi), scale(160, dpi), scale(68, dpi), scale(30, dpi), 1);
+        right_cursor -= 6;
+    }
+    ShowWindow(temp_ctrl, if show_temp_btn { SW_SHOW } else { SW_HIDE });
 
-    // Pagination buttons (GPU card in Live, table card in History list)
+    let cpu_ctrl = a.controls[TOGGLE_CPU - LIVE];
+    SetWindowTextW(cpu_ctrl, wide("CPU %").as_ptr());
+    SendMessageW(cpu_ctrl, WM_SETFONT, btn_font as usize, 1);
+    let show_cpu_btn = detail && has_cpu;
+    if show_cpu_btn {
+        right_cursor -= 62;
+        MoveWindow(cpu_ctrl, scale(right_cursor, dpi), scale(160, dpi), scale(62, dpi), scale(30, dpi), 1);
+    }
+    ShowWindow(cpu_ctrl, if show_cpu_btn { SW_SHOW } else { SW_HIDE });
+
+    // Pagination buttons
     let pagination = [
-        (PAGE_PREV, w - 154, "上一页"),
-        (PAGE_NEXT, w - 90, "下一页"),
+        (PAGE_PREV, w - 154, tr(l, "上一页", "Prev")),
+        (PAGE_NEXT, w - 90, tr(l, "下一页", "Next")),
     ];
     for (id, x, label) in pagination {
         let ctrl = a.controls[id - LIVE];
@@ -2739,58 +3430,123 @@ unsafe fn layout(hwnd: HWND, a: &mut App) {
         );
     }
 
-    // Settings card 1 switches (y = 96 + i*46)
-    let toggles = [
-        (AUTO_START, a.auto_start, "已开启", "已关闭"),
-        (START_HIDDEN, a.settings.start_hidden, "已开启", "已关闭"),
-        (CLOSE_TRAY, a.settings.close_to_tray, "已开启", "已关闭"),
-    ];
-    for (i, (id, on, enabled, disabled)) in toggles.into_iter().enumerate() {
+    // Settings sub-tabs (y = 66, h = 28)
+    for (id, lx, lw, label) in [
+        (SET_TAB_GENERAL, 24, 128, tr(l, "常规与外观", "General & Look")),
+        (SET_TAB_MODEL, 160, 128, tr(l, "模型与数据", "Model & Data")),
+    ] {
         let ctrl = a.controls[id - LIVE];
-        SetWindowTextW(ctrl, wide(if on { enabled } else { disabled }).as_ptr());
+        SetWindowTextW(ctrl, wide(label).as_ptr());
+        SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
+        MoveWindow(ctrl, scale(lx, dpi), scale(66, dpi), scale(lw, dpi), scale(28, dpi), 1);
+        ShowWindow(ctrl, if settings { SW_SHOW } else { SW_HIDE });
+    }
+
+    // Settings -> General switches
+    let on_txt = tr(l, "已开启", "On");
+    let off_txt = tr(l, "已关闭", "Off");
+    for (i, (id, on)) in [
+        (AUTO_START, a.auto_start),
+        (START_HIDDEN, a.settings.start_hidden),
+        (CLOSE_TRAY, a.settings.close_to_tray),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctrl = a.controls[id - LIVE];
+        SetWindowTextW(ctrl, wide(if on { on_txt } else { off_txt }).as_ptr());
         SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
         MoveWindow(
             ctrl,
             scale(w - 24 - 18 - 122, dpi),
-            scale(96 + i as i32 * 46 + 9, dpi),
+            scale(140 + i as i32 * 49 + 10, dpi),
             scale(122, dpi),
-            scale(28, dpi),
+            scale(29, dpi),
             1,
         );
-        ShowWindow(ctrl, if settings { SW_SHOW } else { SW_HIDE });
+        ShowWindow(ctrl, if set_gen { SW_SHOW } else { SW_HIDE });
     }
 
-    // Settings card 2 controls: model save/reset, form factor pills, edits
+    for (i, (id, on)) in [
+        (TRAY_NUMERIC, a.settings.tray_numeric_icon),
+        (MINI_BAR_BTN, a.settings.mini_bar),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctrl = a.controls[id - LIVE];
+        SetWindowTextW(ctrl, wide(if on { on_txt } else { off_txt }).as_ptr());
+        SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
+        MoveWindow(
+            ctrl,
+            scale(w - 24 - 18 - 122, dpi),
+            scale(338 + i as i32 * 49 + 10, dpi),
+            scale(122, dpi),
+            scale(29, dpi),
+            1,
+        );
+        ShowWindow(ctrl, if set_gen { SW_SHOW } else { SW_HIDE });
+    }
+
+    // Theme pills (y = 497)
+    for (i, (id, label)) in [
+        (THEME_SYS, tr(l, "跟随系统", "System")),
+        (THEME_LIGHT, tr(l, "浅色", "Light")),
+        (THEME_DARK, tr(l, "深色", "Dark")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctrl = a.controls[id - LIVE];
+        SetWindowTextW(ctrl, wide(label).as_ptr());
+        SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
+        MoveWindow(
+            ctrl,
+            scale(w - 24 - 18 - 3 * 78 - 2 * 6 + i as i32 * 84, dpi),
+            scale(497, dpi),
+            scale(78, dpi),
+            scale(27, dpi),
+            1,
+        );
+        ShowWindow(ctrl, if set_gen { SW_SHOW } else { SW_HIDE });
+    }
+
+    // Language pills (y = 546)
+    for (i, (id, label)) in [(LANG_ZH, "简体中文"), (LANG_EN, "English")]
+        .into_iter()
+        .enumerate()
+    {
+        let ctrl = a.controls[id - LIVE];
+        SetWindowTextW(ctrl, wide(label).as_ptr());
+        SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
+        MoveWindow(
+            ctrl,
+            scale(w - 24 - 18 - 2 * 88 - 6 + i as i32 * 94, dpi),
+            scale(546, dpi),
+            scale(88, dpi),
+            scale(27, dpi),
+            1,
+        );
+        ShowWindow(ctrl, if set_gen { SW_SHOW } else { SW_HIDE });
+    }
+
+    // Settings -> Model & Data controls
     let save_ctrl = a.controls[MODEL_SAVE - LIVE];
-    SetWindowTextW(save_ctrl, wide("应用参数").as_ptr());
+    SetWindowTextW(save_ctrl, wide(tr(l, "应用参数", "Apply")).as_ptr());
     SendMessageW(save_ctrl, WM_SETFONT, btn_font as usize, 1);
-    MoveWindow(
-        save_ctrl,
-        scale(w - 24 - 18 - 84, dpi),
-        scale(251, dpi),
-        scale(84, dpi),
-        scale(25, dpi),
-        1,
-    );
-    ShowWindow(save_ctrl, if settings { SW_SHOW } else { SW_HIDE });
+    MoveWindow(save_ctrl, scale(w - 24 - 18 - 84, dpi), scale(110, dpi), scale(84, dpi), scale(25, dpi), 1);
+    ShowWindow(save_ctrl, if set_mod { SW_SHOW } else { SW_HIDE });
 
     let reset_ctrl = a.controls[MODEL_RESET - LIVE];
-    SetWindowTextW(reset_ctrl, wide("恢复默认").as_ptr());
+    SetWindowTextW(reset_ctrl, wide(tr(l, "恢复默认", "Defaults")).as_ptr());
     SendMessageW(reset_ctrl, WM_SETFONT, btn_font as usize, 1);
-    MoveWindow(
-        reset_ctrl,
-        scale(w - 24 - 18 - 84 - 8 - 84, dpi),
-        scale(251, dpi),
-        scale(84, dpi),
-        scale(25, dpi),
-        1,
-    );
-    ShowWindow(reset_ctrl, if settings { SW_SHOW } else { SW_HIDE });
+    MoveWindow(reset_ctrl, scale(w - 24 - 18 - 84 - 8 - 84, dpi), scale(110, dpi), scale(84, dpi), scale(25, dpi), 1);
+    ShowWindow(reset_ctrl, if set_mod { SW_SHOW } else { SW_HIDE });
 
     for (i, (id, label)) in [
-        (FORM_AUTO, "自动"),
-        (FORM_LAPTOP, "笔记本"),
-        (FORM_DESKTOP, "台式机"),
+        (FORM_AUTO, tr(l, "自动", "Auto")),
+        (FORM_LAPTOP, tr(l, "笔记本", "Laptop")),
+        (FORM_DESKTOP, tr(l, "台式机", "Desktop")),
     ]
     .into_iter()
     .enumerate()
@@ -2801,26 +3557,19 @@ unsafe fn layout(hwnd: HWND, a: &mut App) {
         MoveWindow(
             ctrl,
             scale(w - 24 - 18 - 3 * 68 - 2 * 6 + i as i32 * 74, dpi),
-            scale(335, dpi),
+            scale(202, dpi),
             scale(68, dpi),
             scale(27, dpi),
             1,
         );
-        ShowWindow(ctrl, if settings { SW_SHOW } else { SW_HIDE });
+        ShowWindow(ctrl, if set_mod { SW_SHOW } else { SW_HIDE });
     }
 
-    // Native EDIT inputs
+    // Native EDIT inputs (only visible on Model & Data sub-tab)
     let price_edit = a.edits[0];
     SendMessageW(price_edit, WM_SETFONT, edit_font as usize, 1);
-    MoveWindow(
-        price_edit,
-        scale(w - 24 - 18 - 96, dpi),
-        scale(291, dpi),
-        scale(96, dpi),
-        scale(25, dpi),
-        1,
-    );
-    ShowWindow(price_edit, if settings { SW_SHOW } else { SW_HIDE });
+    MoveWindow(price_edit, scale(w - 24 - 18 - 96, dpi), scale(154, dpi), scale(96, dpi), scale(25, dpi), 1);
+    ShowWindow(price_edit, if set_mod { SW_SHOW } else { SW_HIDE });
 
     let field_start = 24 + (w - 48) - 18 - 3 * 136 + 8;
     for (i, edit) in a.edits[1..4].iter().enumerate() {
@@ -2828,27 +3577,50 @@ unsafe fn layout(hwnd: HWND, a: &mut App) {
         MoveWindow(
             *edit,
             scale(field_start + i as i32 * 136, dpi),
-            scale(381, dpi),
+            scale(249, dpi),
             scale(68, dpi),
             scale(25, dpi),
             1,
         );
-        ShowWindow(*edit, if settings { SW_SHOW } else { SW_HIDE });
+        ShowWindow(*edit, if set_mod { SW_SHOW } else { SW_HIDE });
     }
 
-    // Settings card 3 button (y = 462)
-    let ctrl = a.controls[OPEN_DATA - LIVE];
-    SetWindowTextW(ctrl, wide("打开数据目录").as_ptr());
-    SendMessageW(ctrl, WM_SETFONT, btn_font as usize, 1);
-    MoveWindow(
-        ctrl,
-        scale(w - 24 - 18 - 116, dpi),
-        scale(462, dpi),
-        scale(116, dpi),
-        scale(27, dpi),
-        1,
-    );
-    ShowWindow(ctrl, if settings { SW_SHOW } else { SW_HIDE });
+    // Data & Storage buttons (y = 337, 421, 480)
+    let open_ctrl = a.controls[OPEN_DATA - LIVE];
+    SetWindowTextW(open_ctrl, wide(tr(l, "打开数据目录", "Open Folder")).as_ptr());
+    SendMessageW(open_ctrl, WM_SETFONT, btn_font as usize, 1);
+    MoveWindow(open_ctrl, scale(w - 24 - 18 - 116, dpi), scale(337, dpi), scale(116, dpi), scale(27, dpi), 1);
+    ShowWindow(open_ctrl, if set_mod { SW_SHOW } else { SW_HIDE });
+
+    let ret_lbl = match (a.settings.retention_days, l) {
+        (0, Lang::Zh) => "永久保留".to_string(),
+        (0, Lang::En) => "Forever".to_string(),
+        (d, Lang::Zh) => format!("{d} 天"),
+        (d, Lang::En) => format!("{d} Days"),
+    };
+    let ret_ctrl = a.controls[RETENTION_CYCLE - LIVE];
+    SetWindowTextW(ret_ctrl, wide(&ret_lbl).as_ptr());
+    SendMessageW(ret_ctrl, WM_SETFONT, btn_font as usize, 1);
+    MoveWindow(ret_ctrl, scale(w - 24 - 18 - 96 - 8 - 96, dpi), scale(421, dpi), scale(96, dpi), scale(27, dpi), 1);
+    ShowWindow(ret_ctrl, if set_mod { SW_SHOW } else { SW_HIDE });
+
+    let prune_ctrl = a.controls[PRUNE_NOW - LIVE];
+    SetWindowTextW(prune_ctrl, wide(tr(l, "立即清理", "Prune Now")).as_ptr());
+    SendMessageW(prune_ctrl, WM_SETFONT, btn_font as usize, 1);
+    MoveWindow(prune_ctrl, scale(w - 24 - 18 - 96, dpi), scale(421, dpi), scale(96, dpi), scale(27, dpi), 1);
+    ShowWindow(prune_ctrl, if set_mod { SW_SHOW } else { SW_HIDE });
+
+    let csv_ctrl = a.controls[EXPORT_CSV - LIVE];
+    SetWindowTextW(csv_ctrl, wide(tr(l, "导出 CSV", "Export CSV")).as_ptr());
+    SendMessageW(csv_ctrl, WM_SETFONT, btn_font as usize, 1);
+    MoveWindow(csv_ctrl, scale(w - 24 - 18 - 96 - 8 - 96, dpi), scale(480, dpi), scale(96, dpi), scale(27, dpi), 1);
+    ShowWindow(csv_ctrl, if set_mod { SW_SHOW } else { SW_HIDE });
+
+    let json_ctrl = a.controls[EXPORT_JSON - LIVE];
+    SetWindowTextW(json_ctrl, wide(tr(l, "导出 JSON", "Export JSON")).as_ptr());
+    SendMessageW(json_ctrl, WM_SETFONT, btn_font as usize, 1);
+    MoveWindow(json_ctrl, scale(w - 24 - 18 - 96, dpi), scale(480, dpi), scale(96, dpi), scale(27, dpi), 1);
+    ShowWindow(json_ctrl, if set_mod { SW_SHOW } else { SW_HIDE });
 }
 
 const APP_ICON: *const u16 = 1usize as *const u16;
@@ -2881,76 +3653,104 @@ unsafe fn tray(hwnd: HWND, a: &mut App, action: u32) {
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = TRAY;
-    nid.hIcon = app_icon(GetModuleHandleW(null()), true);
-    let tip = wide(&format!(
-        "功率监控 | {:.1} W ({}) | 今日 {:.4} kWh",
-        a.snap.total_w,
-        if a.snap.battery_power {
-            "电池"
+    let prev_custom = a.tray_icon;
+    let new_icon = if a.settings.tray_numeric_icon && action != NIM_DELETE {
+        let icon = create_numeric_tray_icon(a.snap.total_w, a.snap.battery_power, a.paused);
+        if icon != 0 {
+            a.tray_icon = icon;
+            icon
         } else {
-            "估算"
-        },
-        a.day().kwh + a.day().legacy_kwh
-    ));
+            a.tray_icon = 0;
+            app_icon(GetModuleHandleW(null()), true)
+        }
+    } else {
+        a.tray_icon = 0;
+        app_icon(GetModuleHandleW(null()), true)
+    };
+    nid.hIcon = new_icon;
+    let l = a.lang();
+    let mode_txt = if a.paused {
+        tr(l, "已暂停", "Paused")
+    } else if a.snap.battery_power {
+        tr(l, "电池", "Battery")
+    } else {
+        tr(l, "估算", "Est.")
+    };
+    let tip = wide(&match l {
+        Lang::Zh => format!(
+            "功率监控 | {:.1} W ({mode_txt}) | 今日 {:.4} kWh",
+            a.snap.total_w,
+            a.day().kwh + a.day().legacy_kwh
+        ),
+        Lang::En => format!(
+            "PowerMonitor | {:.1} W ({mode_txt}) | Today {:.4} kWh",
+            a.snap.total_w,
+            a.day().kwh + a.day().legacy_kwh
+        ),
+    });
     let len = tip.len().min(nid.szTip.len() - 1);
     nid.szTip[..len].copy_from_slice(&tip[..len]);
     let ok = Shell_NotifyIconW(action, &nid) != 0;
     if action == NIM_ADD {
         a.tray = ok;
     }
+    if prev_custom != 0 {
+        DestroyIcon(prev_custom);
+    }
 }
 
 unsafe fn tray_menu(hwnd: HWND, a: &mut App) {
+    let l = a.lang();
     let menu = CreatePopupMenu();
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        SHOW as usize,
-        wide("打开功率监控").as_ptr(),
+    let summary = format!(
+        "{:.1} W · {} {:.4} kWh",
+        a.snap.total_w,
+        tr(l, "今日", "Today"),
+        a.day().kwh + a.day().legacy_kwh
     );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        OPEN_SETTINGS as usize,
-        wide("设置").as_ptr(),
-    );
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&summary).as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, OPEN_LIVE as usize, wide(tr(l, "实时总览", "Live Dashboard")).as_ptr());
+    AppendMenuW(menu, MF_STRING, OPEN_HISTORY as usize, wide(tr(l, "用电历史", "Energy History")).as_ptr());
+    AppendMenuW(menu, MF_STRING, OPEN_SETTINGS as usize, wide(tr(l, "设置", "Settings")).as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     let check = |on: bool| MF_STRING | if on { MF_CHECKED } else { 0 };
     AppendMenuW(
         menu,
-        check(a.auto_start),
-        AUTO_START as usize,
-        wide("开机自动启动").as_ptr(),
+        MF_STRING,
+        TOGGLE_PAUSE as usize,
+        wide(if a.paused {
+            tr(l, "恢复采集", "Resume Sampling")
+        } else {
+            tr(l, "暂停采集", "Pause Sampling")
+        })
+        .as_ptr(),
     );
-    AppendMenuW(
-        menu,
-        check(a.settings.start_hidden),
-        START_HIDDEN as usize,
-        wide("启动时隐藏到托盘").as_ptr(),
-    );
-    AppendMenuW(
-        menu,
-        check(a.settings.close_to_tray),
-        CLOSE_TRAY as usize,
-        wide("关闭窗口时保留在托盘").as_ptr(),
-    );
+    AppendMenuW(menu, check(a.settings.mini_bar), TRAY_MINI_TOGGLE as usize, wide(tr(l, "桌面悬浮条", "Mini Floating Bar")).as_ptr());
+    AppendMenuW(menu, check(a.settings.tray_numeric_icon), TRAY_NUMERIC_TOGGLE as usize, wide(tr(l, "托盘数字图标", "Numeric Tray Icon")).as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, EXIT as usize, wide("退出").as_ptr());
+    AppendMenuW(menu, check(a.auto_start), AUTO_START as usize, wide(tr(l, "开机自动启动", "Launch at Sign-in")).as_ptr());
+    AppendMenuW(menu, check(a.settings.start_hidden), START_HIDDEN as usize, wide(tr(l, "启动时隐藏到托盘", "Start Hidden")).as_ptr());
+    AppendMenuW(menu, check(a.settings.close_to_tray), CLOSE_TRAY as usize, wide(tr(l, "关闭窗口时保留在托盘", "Close to Tray")).as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, EXIT as usize, wide(tr(l, "退出", "Exit")).as_ptr());
     let mut p: POINT = zeroed();
     GetCursorPos(&mut p);
     SetForegroundWindow(hwnd);
-    let command = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_NONOTIFY,
-        p.x,
-        p.y,
-        0,
-        hwnd,
-        null(),
-    );
+    let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, null());
     DestroyMenu(menu);
     match command as usize {
-        SHOW => {
+        SHOW | OPEN_LIVE => {
+            a.view = View::Live;
+            a.close_day();
+            a.refresh();
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            layout(hwnd, a);
+        }
+        OPEN_HISTORY => {
+            a.view = View::History;
+            a.close_day();
             a.refresh();
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
@@ -2962,6 +3762,24 @@ unsafe fn tray_menu(hwnd: HWND, a: &mut App) {
             a.sync_edits_from_settings();
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
+            layout(hwnd, a);
+        }
+        TOGGLE_PAUSE => {
+            a.paused = !a.paused;
+            if a.tray {
+                tray(hwnd, a, NIM_MODIFY);
+            }
+            a.sync_mini_bar(hwnd);
+        }
+        TRAY_MINI_TOGGLE => {
+            a.toggle_mini_bar(hwnd);
+            layout(hwnd, a);
+        }
+        TRAY_NUMERIC_TOGGLE => {
+            a.toggle_tray_numeric();
+            if a.tray {
+                tray(hwnd, a, NIM_MODIFY);
+            }
             layout(hwnd, a);
         }
         AUTO_START => {
@@ -2989,8 +3807,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_CREATE => {
             let app = Box::into_raw(Box::new(App::new()));
-            (*app).edit_bg = CreateSolidBrush(rgb(248, 251, 255));
+            (*app).edit_bg = CreateSolidBrush((*app).pal.edit_bg);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
+            apply_window_dark_frame(hwnd, (*app).pal.dark);
+            SetWindowTextW(hwnd, wide(tr((*app).lang(), "功率监控", "PowerMonitor")).as_ptr());
             for i in 0..BUTTON_COUNT {
                 let ctrl = CreateWindowExW(
                     0,
@@ -3008,7 +3828,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 );
                 (*app).controls[i] = ctrl;
             }
-            let edit_placeholders = ["如 0.60", "自动", "自动", "自动"];
+            let edit_placeholders = ["0.60", "Auto", "Auto", "Auto"];
             for i in 0..EDIT_COUNT {
                 let edit = CreateWindowExW(
                     0,
@@ -3039,7 +3859,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             (*app).sync_edits_from_settings();
             layout(hwnd, &mut *app);
             tray(hwnd, &mut *app, NIM_ADD);
+            (*app).sync_mini_bar(hwnd);
             SetTimer(hwnd, SAMPLE, 1000, None);
+            0
+        }
+        WM_MINI_OPEN if !ptr.is_null() => {
+            (*ptr).refresh();
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            layout(hwnd, &mut *ptr);
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_MINI_CLOSE if !ptr.is_null() => {
+            let mut next = (*ptr).settings;
+            next.mini_bar = false;
+            (*ptr).update_settings(next, None);
+            (*ptr).sync_mini_bar(hwnd);
+            layout(hwnd, &mut *ptr);
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_GETMINMAXINFO => {
@@ -3080,6 +3918,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if a.tray {
                 tray(hwnd, a, NIM_MODIFY);
             }
+            if a.mini_hwnd != 0 {
+                a.sync_mini_bar(hwnd);
+            }
             if visible {
                 if count != a.snap.gpus.len() {
                     layout(hwnd, a);
@@ -3090,8 +3931,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CTLCOLOREDIT if !ptr.is_null() => {
             let dc = wp as isize;
-            SetTextColor(dc, INK);
-            SetBkColor(dc, rgb(248, 251, 255));
+            SetTextColor(dc, (*ptr).pal.ink);
+            SetBkColor(dc, (*ptr).pal.edit_bg);
             (*ptr).edit_bg
         }
         WM_SETCURSOR if !ptr.is_null() => {
@@ -3172,6 +4013,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 FORM_DESKTOP => a.set_form_factor(Some(false)),
                 MODEL_SAVE => a.save_model_from_edits(),
                 MODEL_RESET => a.reset_model_defaults(),
+                SET_TAB_GENERAL => {
+                    a.settings_tab = SettingsTab::General;
+                    a.settings_notice = None;
+                }
+                SET_TAB_MODEL => {
+                    a.settings_tab = SettingsTab::ModelData;
+                    a.db_size_bytes = EnergyState::db_file_size();
+                    a.sync_edits_from_settings();
+                }
+                TRAY_NUMERIC => {
+                    a.toggle_tray_numeric();
+                    if a.tray {
+                        tray(hwnd, a, NIM_MODIFY);
+                    }
+                }
+                MINI_BAR_BTN => a.toggle_mini_bar(hwnd),
+                THEME_SYS => a.set_theme(hwnd, ThemeMode::System),
+                THEME_LIGHT => a.set_theme(hwnd, ThemeMode::Light),
+                THEME_DARK => a.set_theme(hwnd, ThemeMode::Dark),
+                LANG_ZH => a.set_lang(hwnd, Lang::Zh),
+                LANG_EN => a.set_lang(hwnd, Lang::En),
+                RETENTION_CYCLE => a.cycle_retention(),
+                PRUNE_NOW => a.prune_now(),
+                EXPORT_CSV => a.export_data(false),
+                EXPORT_JSON => a.export_data(true),
+                TOGGLE_CPU => a.detail_show_cpu = !a.detail_show_cpu,
+                TOGGLE_TEMP => a.detail_show_temp = !a.detail_show_temp,
                 LAST_7 | LAST_30 => {
                     a.range = if wp & 0xffff == LAST_7 { 7 } else { 30 };
                     a.end = a.today;
@@ -3209,6 +4077,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DRAWITEM if !ptr.is_null() => {
             let d = &*(lp as *const DRAWITEMSTRUCT);
             let a = &*ptr;
+            let p = a.pal;
             let id = d.CtlID as usize;
             let selected = match id {
                 LIVE => a.view == View::Live,
@@ -3220,6 +4089,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 FORM_LAPTOP => a.settings.model_laptop == Some(true),
                 FORM_DESKTOP => a.settings.model_laptop == Some(false),
                 MODEL_SAVE => true,
+                SET_TAB_GENERAL => a.settings_tab == SettingsTab::General,
+                SET_TAB_MODEL => a.settings_tab == SettingsTab::ModelData,
+                THEME_SYS => a.settings.theme == ThemeMode::System,
+                THEME_LIGHT => a.settings.theme == ThemeMode::Light,
+                THEME_DARK => a.settings.theme == ThemeMode::Dark,
+                LANG_ZH => a.settings.lang == Lang::Zh,
+                LANG_EN => a.settings.lang == Lang::En,
+                TOGGLE_CPU => a.detail_show_cpu,
+                TOGGLE_TEMP => a.detail_show_temp,
                 _ => false,
             };
             let pressed = d.itemState & ODS_SELECTED != 0;
@@ -3230,39 +4108,67 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 AUTO_START => Some(a.auto_start),
                 START_HIDDEN => Some(a.settings.start_hidden),
                 CLOSE_TRAY => Some(a.settings.close_to_tray),
+                TRAY_NUMERIC => Some(a.settings.tray_numeric_icon),
+                MINI_BAR_BTN => Some(a.settings.mini_bar),
                 _ => None,
             };
             if let Some(on) = toggle {
-                draw_switch(d, on, pressed, dpi, a.fonts.btn);
+                draw_switch(d, on, pressed, dpi, a.fonts.btn, p);
                 return 1;
             }
+            let outside_card = matches!(
+                id,
+                LIVE | HISTORY
+                    | SETTINGS
+                    | LAST_7
+                    | LAST_30
+                    | PREV
+                    | NEXT
+                    | SET_TAB_GENERAL
+                    | SET_TAB_MODEL
+                    | TOGGLE_CPU
+                    | TOGGLE_TEMP
+                    | ZOOM_SEL
+                    | RESET_VIEW
+                    | BACK_LIST
+            );
+            let outer_brush = CreateSolidBrush(if outside_card { p.back } else { p.card });
+            FillRect(d.hDC, &r, outer_brush);
+            DeleteObject(outer_brush);
             if id == ZOOM_SEL {
-                draw_zoom_button(d, dpi, a.fonts.btn);
+                draw_zoom_button(d, dpi, a.fonts.btn, p);
                 return 1;
             }
-            let solid_active = matches!(id, LIVE | HISTORY | SETTINGS | LAST_7 | LAST_30 | MODEL_SAVE) && selected;
+            let solid_active = matches!(
+                id,
+                LIVE | HISTORY | SETTINGS | LAST_7 | LAST_30 | MODEL_SAVE | SET_TAB_GENERAL | SET_TAB_MODEL
+            ) && selected;
+            let active_border = if id == TOGGLE_CPU && selected {
+                p.purple
+            } else if id == TOGGLE_TEMP && selected {
+                p.amber_line
+            } else if solid_active || selected {
+                p.blue
+            } else if hovered {
+                p.tip_border
+            } else {
+                p.border
+            };
             let bg_color = if solid_active {
                 if pressed {
-                    rgb(21, 70, 162)
+                    p.blue_line
                 } else {
-                    BLUE
+                    p.blue
                 }
             } else if selected || pressed {
-                TINT
+                p.tint
             } else if hovered {
-                BLUE_SOFT
+                p.blue_soft
             } else {
-                WHITE
-            };
-            let border_color = if solid_active || selected {
-                BLUE
-            } else if hovered {
-                rgb(154, 184, 228)
-            } else {
-                BORDER
+                p.card
             };
             let bg = CreateSolidBrush(bg_color);
-            let pen = CreatePen(PS_SOLID as i32, 1, border_color);
+            let pen = CreatePen(PS_SOLID as i32, 1, active_border);
             let old_b = SelectObject(d.hDC, bg);
             let old_p = SelectObject(d.hDC, pen);
             RoundRect(
@@ -3285,13 +4191,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SetTextColor(
                 d.hDC,
                 if d.itemState & ODS_DISABLED != 0 {
-                    MUTED
+                    p.muted
                 } else if solid_active {
-                    WHITE
+                    if p.dark { rgb(12, 18, 28) } else { rgb(255, 255, 255) }
+                } else if id == TOGGLE_CPU && selected {
+                    p.purple
+                } else if id == TOGGLE_TEMP && selected {
+                    p.amber_line
                 } else if selected {
-                    BLUE
+                    p.blue
                 } else {
-                    INK
+                    p.ink
                 },
             );
             let mut inside = r;
@@ -3300,7 +4210,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 text.as_ptr(),
                 -1,
                 &mut inside,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
             if d.itemState & ODS_FOCUS != 0 {
                 let inset = scale(3, dpi);
@@ -3630,8 +4540,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let mut a = Box::from_raw(ptr);
                 a.energy.save();
+                if a.mini_hwnd != 0 {
+                    mini_bar::destroy(a.mini_hwnd);
+                    a.mini_hwnd = 0;
+                }
                 if a.tray {
                     tray(hwnd, &mut a, NIM_DELETE);
+                }
+                if a.tray_icon != 0 {
+                    DestroyIcon(a.tray_icon);
                 }
                 a.fonts.clear();
                 if a.edit_bg != 0 {
@@ -3800,10 +4717,27 @@ mod tests {
     #[test]
     fn series_stats_computes_avg_min_max_and_kwh() {
         let data = vec![
-            (0, Some(10.0), Some(2.0)),
-            (10, Some(20.0), Some(4.0)),
-            (20, None, None),
-            (30, Some(30.0), None),
+            DetailPoint {
+                offset: 0,
+                total_w: Some(10.0),
+                gpu_w: Some(2.0),
+                ..Default::default()
+            },
+            DetailPoint {
+                offset: 10,
+                total_w: Some(20.0),
+                gpu_w: Some(4.0),
+                ..Default::default()
+            },
+            DetailPoint {
+                offset: 20,
+                ..Default::default()
+            },
+            DetailPoint {
+                offset: 30,
+                total_w: Some(30.0),
+                ..Default::default()
+            },
         ];
         let stats = compute_series_stats(&data, 10, 0, 40).unwrap();
         assert!((stats.avg_w - 20.0).abs() < 1e-6);

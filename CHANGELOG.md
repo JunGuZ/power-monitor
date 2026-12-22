@@ -2,6 +2,36 @@
 
 All notable changes to PowerMonitor are documented here. The format loosely follows [Keep a Changelog](https://keepachangelog.com/) and the project uses semantic-style version numbers.
 
+## [3.4.0] - 2026-12-22
+
+### Added
+
+- **Daily energy bar chart** in History list view with stacked Battery vs. Estimated/Other segments, hover tooltips, and click-to-open day detail.
+- **Window & selection stats pill** in History detail (average, min, peak, GPU avg, ~kWh) plus a dashed horizontal average reference line.
+- **Live 10-minute chart hover tooltip** with vertical guide line, markers, and local timestamp.
+- **Pricing & estimation model settings** (unit electricity price, form factor selector, base/CPU/GPU full-load watts) persisted in SQLite with UI > env var > default priority; displays estimated cost across Live, History list, and History detail.
+- **CPU% & GPU°C overlays** in History detail 10-second view with secondary right-side `0–100` axis, plus extended `detail_samples` columns (`battery_ws`, `peak_w`, `cpu_pct`, `gpu_temp_c`) with automatic forward migration.
+- **Data retention & export**: database file size readout, configurable 10-second detail pruning (daily totals kept), and UTF-8 CSV (with Excel BOM) / JSON daily summary exports into `exports\`.
+- **Light / Dark / System theme** support including native Windows dark titlebar (loaded dynamically from `dwmapi.dll`).
+- **Bilingual UI (Simplified Chinese / English)** with instant switching.
+- **Dynamic numeric wattage tray icon** (color-coded for battery/AC/high power/paused) and enriched tray menu (summary, view shortcuts, pause/resume sampling).
+- **Always-on-top draggable mini floating bar** showing live W, CPU%, and GPU temperature.
+- Mouse-wheel zoom centered at cursor, double-click to reset view, `Esc` step-back, and `WM_SETCURSOR` hand/cross cursors.
+
+### Changed
+
+- Compact unified top header bar (title, tabs, and live source badge on one row); removed trailing `·` on active tabs in favor of solid pill highlights.
+- Moved "放大到所选" (Zoom to selection) button out of the chart plot area into the toolbar row so it no longer obscures curve peaks.
+- Hides the GPU power legend automatically when no GPU power telemetry exists.
+- Improved curve clipping (`GdipSetClipRect`), Bézier control clamping, gradient `WrapModeTileFlipXY` (prevents hairline seams), finer nice-number Y-axis ticks (4 dashed intervals), and evenly spaced X-axis ticks when zoomed.
+- Unified inline `kWh` unit on Today Energy card, right-aligned numeric columns in History table, added CPU progress bar and GPU temperature semantic coloring.
+- Split Settings into two sub-tabs ("常规与外观" / "模型与数据") so all controls fit cleanly down to the minimum `710×650` window size.
+
+### Performance
+
+- Skips SQLite queries and `InvalidateRect` while hidden to tray or minimized; avoids redundant full-day queries on unchanged past days.
+- Caches GDI fonts by DPI in `FontCache`, caches environment overrides, and reuses `AdapterHandle` instances across samples.
+
 ## [3.3.0] - 2026-12-16
 
 ### Added
