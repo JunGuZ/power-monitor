@@ -22,10 +22,22 @@ struct Bucket {
     peak_w: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub start_hidden: bool,
     pub close_to_tray: bool,
+    pub electricity_price: Option<f64>,
+    pub model_laptop: Option<bool>,
+    pub model_base_w: Option<f64>,
+    pub model_cpu_load_w: Option<f64>,
+    pub model_gpu_load_w: Option<f64>,
+}
+
+impl Settings {
+    pub fn effective_price(&self) -> Option<f64> {
+        self.electricity_price
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
 }
 
 impl Default for Settings {
@@ -33,6 +45,11 @@ impl Default for Settings {
         Self {
             start_hidden: false,
             close_to_tray: true,
+            electricity_price: None,
+            model_laptop: None,
+            model_base_w: None,
+            model_cpu_load_w: None,
+            model_gpu_load_w: None,
         }
     }
 }
@@ -73,10 +90,27 @@ impl EnergyState {
             let mut stmt = db.prepare_cached("SELECT key, value FROM settings")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let value = row.get::<_, String>(1)? == "1";
-                match row.get::<_, String>(0)?.as_str() {
-                    "start_hidden" => settings.start_hidden = value,
-                    "close_to_tray" => settings.close_to_tray = value,
+                let key = row.get::<_, String>(0)?;
+                let raw = row.get::<_, String>(1)?;
+                match key.as_str() {
+                    "start_hidden" => settings.start_hidden = raw == "1",
+                    "close_to_tray" => settings.close_to_tray = raw == "1",
+                    "electricity_price" => {
+                        settings.electricity_price = raw
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0);
+                    }
+                    "model_laptop" => {
+                        settings.model_laptop = match raw.as_str() {
+                            "laptop" => Some(true),
+                            "desktop" => Some(false),
+                            _ => None,
+                        };
+                    }
+                    "model_base_w" => settings.model_base_w = parse_watts(&raw),
+                    "model_cpu_load_w" => settings.model_cpu_load_w = parse_watts(&raw),
+                    "model_gpu_load_w" => settings.model_gpu_load_w = parse_watts(&raw),
                     _ => {}
                 }
             }
@@ -96,6 +130,53 @@ impl EnergyState {
                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     params![key, if value { "1" } else { "0" }],
                 )?;
+            }
+            let optionals = [
+                (
+                    "electricity_price",
+                    settings
+                        .electricity_price
+                        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0)
+                        .map(|v| format!("{v:.4}")),
+                ),
+                (
+                    "model_laptop",
+                    settings
+                        .model_laptop
+                        .map(|laptop| if laptop { "laptop" } else { "desktop" }.to_string()),
+                ),
+                (
+                    "model_base_w",
+                    settings
+                        .model_base_w
+                        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10_000.0)
+                        .map(|v| format!("{v:.2}")),
+                ),
+                (
+                    "model_cpu_load_w",
+                    settings
+                        .model_cpu_load_w
+                        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10_000.0)
+                        .map(|v| format!("{v:.2}")),
+                ),
+                (
+                    "model_gpu_load_w",
+                    settings
+                        .model_gpu_load_w
+                        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10_000.0)
+                        .map(|v| format!("{v:.2}")),
+                ),
+            ];
+            for (key, value) in optionals {
+                if let Some(text) = value {
+                    tx.execute(
+                        "INSERT INTO settings VALUES (?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        params![key, text],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM settings WHERE key = ?", [key])?;
+                }
             }
             tx.commit()?;
         }
@@ -547,6 +628,12 @@ impl EnergyState {
     }
 }
 
+fn parse_watts(raw: &str) -> Option<f64> {
+    raw.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10_000.0)
+}
+
 fn minute_second_of_day(minute: i64) -> Option<u32> {
     let local = DateTime::from_timestamp(minute * 60, 0)?.with_timezone(&Local);
     Some(local.hour() * 3600 + local.minute() * 60)
@@ -666,6 +753,11 @@ mod tests {
         let expected = Settings {
             start_hidden: true,
             close_to_tray: false,
+            electricity_price: Some(0.65),
+            model_laptop: Some(false),
+            model_base_w: Some(50.0),
+            model_cpu_load_w: Some(110.0),
+            model_gpu_load_w: Some(160.0),
         };
         state.save_settings(expected).unwrap();
         assert_eq!(state.load_settings().unwrap(), expected);

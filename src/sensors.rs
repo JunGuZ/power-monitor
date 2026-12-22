@@ -34,6 +34,16 @@ pub struct GpuReading {
     pub luid: u64,
 }
 
+/// Optional user overrides configured from the Settings UI.
+/// Priority: UI override > environment variable > built-in default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ModelOverrides {
+    pub laptop: Option<bool>,
+    pub base_w: Option<f64>,
+    pub cpu_load_w: Option<f64>,
+    pub gpu_load_w: Option<f64>,
+}
+
 /// Model coefficients are estimates, in watts. GPU telemetry is added separately.
 #[derive(Clone, Copy, Debug)]
 pub struct PowerModelInputs {
@@ -44,23 +54,42 @@ pub struct PowerModelInputs {
 }
 
 impl PowerModelInputs {
-    fn from_environment(laptop: bool) -> Self {
-        fn watts(key: &str, fallback: f64) -> f64 {
-            std::env::var(key)
-                .ok()
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10_000.0)
-                .unwrap_or(fallback)
+    pub fn defaults(laptop: bool) -> (f64, f64, f64) {
+        if laptop {
+            (12.0, 38.0, 35.0)
+        } else {
+            (45.0, 95.0, 120.0)
         }
+    }
+
+    fn resolve(laptop: bool, env: &ModelOverrides, ui: &ModelOverrides) -> Self {
+        let (def_base, def_cpu, def_gpu) = Self::defaults(laptop);
         Self {
-            base_w: watts("POWER_MONITOR_BASE_W", if laptop { 12.0 } else { 45.0 }),
-            cpu_load_w: watts("POWER_MONITOR_CPU_LOAD_W", if laptop { 38.0 } else { 95.0 }),
-            gpu_load_w: watts(
-                "POWER_MONITOR_GPU_LOAD_W",
-                if laptop { 35.0 } else { 120.0 },
-            ),
+            base_w: ui.base_w.or(env.base_w).unwrap_or(def_base),
+            cpu_load_w: ui.cpu_load_w.or(env.cpu_load_w).unwrap_or(def_cpu),
+            gpu_load_w: ui.gpu_load_w.or(env.gpu_load_w).unwrap_or(def_gpu),
             laptop,
         }
+    }
+}
+
+fn read_env_overrides() -> ModelOverrides {
+    fn watts(key: &str) -> Option<f64> {
+        std::env::var(key)
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 10_000.0)
+    }
+    let laptop = match std::env::var("POWER_MONITOR_FORM_FACTOR").ok().as_deref() {
+        Some("laptop") => Some(true),
+        Some("desktop") => Some(false),
+        _ => None,
+    };
+    ModelOverrides {
+        laptop,
+        base_w: watts("POWER_MONITOR_BASE_W"),
+        cpu_load_w: watts("POWER_MONITOR_CPU_LOAD_W"),
+        gpu_load_w: watts("POWER_MONITOR_GPU_LOAD_W"),
     }
 }
 
@@ -602,30 +631,44 @@ fn read_battery() -> BatteryReading {
 
 pub struct SensorHub {
     adapters: Vec<GpuReading>,
+    adapter_handles: Vec<Option<AdapterHandle>>,
     nvml: Option<NvmlReader>,
     gpu_engines: Option<GpuEngineSampler>,
     cpu: CpuSampler,
+    env_overrides: ModelOverrides,
+    ui_overrides: ModelOverrides,
 }
 impl SensorHub {
     pub fn new() -> Self {
         let adapters = enumerate_adapters();
+        let adapter_handles = adapters
+            .iter()
+            .map(|a| AdapterHandle::open(a.luid))
+            .collect();
         let nvml = NvmlReader::new(&adapters);
         Self {
             adapters,
+            adapter_handles,
             nvml,
             gpu_engines: GpuEngineSampler::new(),
             cpu: CpuSampler::new(),
+            env_overrides: read_env_overrides(),
+            ui_overrides: ModelOverrides::default(),
         }
+    }
+    pub fn set_overrides(&mut self, overrides: ModelOverrides) {
+        self.ui_overrides = overrides;
     }
     pub fn sample(&mut self) -> SensorSnapshot {
         let cpu_pct = self.cpu.sample();
         let battery = read_battery();
-        let laptop = match std::env::var("POWER_MONITOR_FORM_FACTOR").ok().as_deref() {
-            Some("laptop") => true,
-            Some("desktop") => false,
-            _ => battery.present.unwrap_or(false),
-        };
-        let model_inputs = PowerModelInputs::from_environment(laptop);
+        let laptop = self
+            .ui_overrides
+            .laptop
+            .or(self.env_overrides.laptop)
+            .unwrap_or_else(|| battery.present.unwrap_or(false));
+        let model_inputs =
+            PowerModelInputs::resolve(laptop, &self.env_overrides, &self.ui_overrides);
         let usage = self
             .gpu_engines
             .as_mut()
@@ -634,11 +677,11 @@ impl SensorHub {
         let gpus: Vec<GpuReading> = self
             .adapters
             .iter()
-            .map(|adapter| {
+            .zip(self.adapter_handles.iter())
+            .map(|(adapter, handle)| {
                 let mut reading = adapter.clone();
                 reading.usage_pct = usage.get(&reading.luid).copied();
-                reading.temp_c =
-                    AdapterHandle::open(reading.luid).and_then(|handle| handle.temperature());
+                reading.temp_c = handle.as_ref().and_then(|h| h.temperature());
                 if let Some(nvml) = &self.nvml {
                     let (power, temperature) = nvml.read(reading.luid);
                     if power.is_some() {
